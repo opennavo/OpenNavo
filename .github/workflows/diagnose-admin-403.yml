@@ -1,0 +1,47 @@
+name: Diagnose admin register 403
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/diagnose-admin-403.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe the public admin endpoint with an invalid token
+        run: |
+          node --input-type=module <<'JS'
+          const url = 'https://api.opennavo.com/admin-api/desktop-releases';
+          const agents = [
+            undefined,
+            'node',
+            'curl/8.7.1',
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          ];
+          for (const ua of agents) {
+            const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer invalid-probe' };
+            if (ua) headers['User-Agent'] = ua;
+            let result;
+            try {
+              const response = await fetch(url, { method: 'POST', headers, body: '{}', redirect: 'error' });
+              const text = await response.text();
+              result = {
+                ua: ua ?? '(default)',
+                status: response.status,
+                contentType: response.headers.get('content-type'),
+                server: response.headers.get('server'),
+                cfMitigated: response.headers.get('cf-mitigated'),
+                cfRay: response.headers.get('cf-ray'),
+                body: text.slice(0, 120)
+              };
+            } catch (error) {
+              result = { ua: ua ?? '(default)', error: String(error) };
+            }
+            console.log(JSON.stringify(result));
+          }
+          JS
