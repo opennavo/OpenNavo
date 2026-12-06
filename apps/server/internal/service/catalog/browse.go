@@ -281,13 +281,15 @@ func (s *PublicService) WarmBrowse(ctx context.Context) {
 	timer := time.NewTicker(30 * time.Second)
 	defer timer.Stop()
 	for {
+		scoped := *s
+		scoped.Cache = cache.Scope(ctx, s.Cache)
 		for _, kind := range []string{"apps", "fonts"} {
 			if ctx.Err() != nil {
 				return
 			}
 			missing := false
 			for _, locale := range i18n.SiteLocales {
-				if _, ok := s.cachedBrowsePage(ctx, browseKey(kind, string(locale), "", 1)); !ok {
+				if _, ok := scoped.cachedBrowsePage(ctx, browseKey(kind, string(locale), "", 1)); !ok {
 					missing = true
 					break
 				}

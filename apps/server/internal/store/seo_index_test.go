@@ -14,6 +14,9 @@ func TestIndexFactsCarryFontAndPopularity(t *testing.T) {
 	require.True(t, (IndexRow{Token: "font-example"}).Facts().IsFont)
 	require.Equal(t, 500, f.Rank30d)
 	require.Equal(t, 50, f.Installs30d)
+	require.False(t, (IndexRow{Description: "\n\t\r \u00a0\u202f"}).Facts().HasSubstantiveContent)
+	require.Contains(t, indexOverviewColumns, `\00A0`)
+	require.Contains(t, indexOverviewColumns, `\202F`)
 }
 
 func TestSitemapSettingsDefaultsAndStoredOverrides(t *testing.T) {

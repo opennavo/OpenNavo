@@ -78,7 +78,7 @@ class FakeCaddy:
         return ''
 
 
-def prepare_on_host(root, api_environment, include_public_mcp=False, api_proxy_alias=None):
+def prepare_on_host(root, api_environment, include_public_mcp=False, api_proxy_alias=None, admin_static_alias=None):
     """Prepare a release on a minimal existing host and return the deployment and its candidate overlay."""
     directory = Path(root)
     # Pin host configuration so lint's isolated verification environment cannot change it.
@@ -95,6 +95,8 @@ def prepare_on_host(root, api_environment, include_public_mcp=False, api_proxy_a
     overlay['services'][services['admin']]['volumes'] = [
         {'source': str(directory / 'admin.caddy'), 'target': '/etc/caddy/Caddyfile'},
         {'source': str(directory / 'admin'), 'target': '/srv/admin'}]
+    if admin_static_alias:
+        overlay['services'][services['admin']]['networks'] = {'proxy': {'aliases': [admin_static_alias]}}
     if include_public_mcp:
         overlay['services'][services['api']]['networks'] = {'proxy': {'aliases': ['api-proxy']}}
         overlay['services'][services['public-mcp']].update({
@@ -2932,6 +2934,160 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
             reason = json.loads(obj.degraded_path.read_text())['reason']
             self.assertIn('candidate cleanup failed', reason)
             self.assertIn('rollback restore was verified', reason)
+
+    def test_install_web_assets_route_and_listener_are_idempotent_and_replace_aliases(self):
+        caddy = ('{$WEB_DOMAIN} {\n'
+                 '\timport security-web\n'
+                 '\tencode zstd gzip\n'
+                 '\treverse_proxy {\n'
+                 '\t\tdynamic a\n'
+                 '\t}\n'
+                 '}\n')
+        first = deploy.install_web_assets_route(caddy, 'admin-static-rel1')
+        self.assertIn('reverse_proxy admin-static-rel1:8082', first)
+        self.assertEqual(deploy.install_web_assets_route(first, 'admin-static-rel1'), first)
+        second = deploy.install_web_assets_route(first, 'admin-static-rel2')
+        self.assertNotIn('admin-static-rel1', second)
+        self.assertIn('reverse_proxy admin-static-rel2:8082', second)
+        self.assertIn('not path /_nuxt/builds /_nuxt/builds/*', second)
+        self.assertEqual(second.count('handle @webAssets {'), 1)
+
+        admin_caddy = ':8081 {\n\troot * /srv/admin\n\tfile_server\n}\n'
+        with_listener = deploy.install_web_assets_listener(admin_caddy)
+        self.assertIn(':8082 {', with_listener)
+        self.assertIn('root * /srv/web-assets', with_listener)
+        self.assertIn('path_regexp ^/_nuxt/[A-Za-z0-9_-][A-Za-z0-9._-]*$', with_listener)
+        self.assertIn('precompressed br gzip', with_listener)
+        self.assertEqual(deploy.install_web_assets_listener(with_listener), with_listener)
+
+    def test_prepare_wires_static_web_assets_through_admin_when_proxy_alias_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            obj, candidate = prepare_on_host(root, {}, admin_static_alias='admin-static-previous')
+            admin = candidate['services'][obj.services['admin']]
+            expected_alias = 'admin-static-' + obj.release
+            self.assertEqual(admin['networks']['proxy']['aliases'], [expected_alias])
+            mounts = {mount['target']: mount for mount in admin['volumes']}
+            self.assertEqual(mounts['/etc/caddy/Caddyfile']['source'], str(obj.directory / 'Caddyfile.admin'))
+            self.assertEqual(mounts['/srv/web-assets']['source'], str(obj.directory / 'web-assets'))
+            self.assertTrue(mounts['/srv/web-assets']['read_only'])
+            next_caddy = (obj.directory / 'Caddyfile.next').read_text()
+            self.assertIn(f'reverse_proxy {expected_alias}:8082', next_caddy)
+            self.assertIn('not path /_nuxt/builds /_nuxt/builds/*', next_caddy)
+            admin_caddy = (obj.directory / 'Caddyfile.admin').read_text()
+            self.assertIn(':8082 {', admin_caddy)
+            self.assertIn('precompressed br gzip', admin_caddy)
+
+    def test_prepare_rewrites_existing_shared_web_assets_mount_to_candidate_release(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / '.env').write_text('PUBLIC_MCP_PROXY_IP=172.30.80.3\nPUBLIC_MCP_PROXY_IP_ALT=172.30.80.4\n')
+            for name in ['deploy', 'releases', 'assets', 'shared-web-assets']:
+                (directory / name).mkdir()
+            (directory / 'admin.caddy').write_text(':8081 {}')
+            services = {kind: kind + '_previous' for kind in ['api', 'web', 'mcp', 'admin']}
+            (directory / 'deploy/github-state.json').write_text(json.dumps({'services': services}))
+            overlay = {'services': {name: {'environment': {}, 'networks': {}} for name in services.values()}}
+            overlay['services'][services['web']]['volumes'] = [
+                {'source': str(directory / 'assets'), 'target': '/app/.output/public/_nuxt'}]
+            overlay['services'][services['admin']].update({
+                'networks': {'proxy': {'aliases': ['admin-static-previous']}},
+                'volumes': [
+                    {'source': str(directory / 'admin.caddy'), 'target': '/etc/caddy/Caddyfile'},
+                    {'source': str(directory / 'admin'), 'target': '/srv/admin'},
+                    {'type': 'bind', 'source': str(directory / 'shared-web-assets'), 'target': '/srv/web-assets', 'read_only': False},
+                ],
+            })
+            (directory / 'deploy/rolling.compose.json').write_text(json.dumps(overlay))
+            (directory / 'current-release.env').write_text('SERVER_IMAGE=old\n')
+            (directory / 'live.caddy').write_text('{$WEB_DOMAIN} {\n\treverse_proxy {\n\t\tdynamic a\n\t}\n}\n')
+            obj = deploy.Deployment({'root': root, 'caddy_file': 'live.caddy', 'caddy_container': 'fixture-caddy',
+                                     'compose_file': 'compose.yml', 'project': 'fixture'}, payload())
+            with patch.object(deploy, 'command', return_value='fixture-container'):
+                obj.prepare(archive())
+            candidate = json.loads((obj.directory / 'rolling.compose.json').read_text())
+            admin_mounts = [m for m in candidate['services'][obj.services['admin']]['volumes'] if m['target'] == '/srv/web-assets']
+            self.assertEqual(len(admin_mounts), 1)
+            self.assertEqual(admin_mounts[0]['source'], str(obj.directory / 'web-assets'))
+            self.assertTrue(admin_mounts[0]['read_only'])
+            # Rollback admin service retains its original shared mount untouched.
+            old_mounts = [m for m in candidate['services']['admin_previous']['volumes'] if m['target'] == '/srv/web-assets']
+            self.assertEqual(old_mounts[0]['source'], str(directory / 'shared-web-assets'))
+
+    def test_prepare_replaces_named_volume_nocopy_and_short_syntax_mounts_cleanly(self):
+        for web_assets_mount in [
+            {'type': 'volume', 'source': 'web-assets-vol', 'target': '/srv/web-assets', 'volume': {'nocopy': True}},
+            '/srv/shared-assets:/srv/web-assets:ro',
+        ]:
+            with self.subTest(mount=web_assets_mount), tempfile.TemporaryDirectory() as root:
+                directory = Path(root)
+                (directory / '.env').write_text('PUBLIC_MCP_PROXY_IP=172.30.80.3\nPUBLIC_MCP_PROXY_IP_ALT=172.30.80.4\n')
+                for name in ['deploy', 'releases', 'assets', 'admin']:
+                    (directory / name).mkdir()
+                (directory / 'admin.caddy').write_text(':8081 {}')
+                services = {kind: kind + '_previous' for kind in ['api', 'web', 'mcp', 'admin']}
+                (directory / 'deploy/github-state.json').write_text(json.dumps({'services': services}))
+                overlay = {'services': {name: {'environment': {}, 'networks': {}} for name in services.values()}}
+                overlay['services'][services['web']]['volumes'] = [f'{directory / "assets"}:/app/.output/public/_nuxt:ro']
+                # Place the web-assets mount BEFORE Caddyfile and /srv/admin (including short syntax) to test mount_source().
+                overlay['services'][services['admin']].update({
+                    'networks': {'proxy': {'aliases': ['admin-static-previous']}},
+                    'volumes': [
+                        web_assets_mount,
+                        f'{directory / "admin.caddy"}:/etc/caddy/Caddyfile:ro',
+                        {'source': str(directory / 'admin'), 'target': '/srv/admin'},
+                    ],
+                })
+                (directory / 'deploy/rolling.compose.json').write_text(json.dumps(overlay))
+                (directory / 'current-release.env').write_text('SERVER_IMAGE=old\n')
+                (directory / 'live.caddy').write_text('{$WEB_DOMAIN} {\n\treverse_proxy {\n\t\tdynamic a\n\t}\n}\n')
+                obj = deploy.Deployment({'root': root, 'caddy_file': 'live.caddy', 'caddy_container': 'fixture-caddy',
+                                         'compose_file': 'compose.yml', 'project': 'fixture'}, payload())
+                with patch.object(deploy, 'command', return_value='fixture-container'):
+                    obj.prepare(archive())
+                candidate = json.loads((obj.directory / 'rolling.compose.json').read_text())
+                admin_mounts = [m for m in candidate['services'][obj.services['admin']]['volumes']
+                                if isinstance(m, dict) and m.get('target') == '/srv/web-assets']
+                self.assertEqual(admin_mounts, [{
+                    'type': 'bind',
+                    'source': str(obj.directory / 'web-assets'),
+                    'target': '/srv/web-assets',
+                    'read_only': True,
+                }])
+                self.assertNotIn('volume', admin_mounts[0])
+
+    def test_prepare_updates_existing_image_cache_memory_limits(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / '.env').write_text('PUBLIC_MCP_PROXY_IP=172.30.80.3\nPUBLIC_MCP_PROXY_IP_ALT=172.30.80.4\n')
+            for name in ['deploy', 'releases', 'assets']:
+                (directory / name).mkdir()
+            (directory / 'admin.caddy').write_text(':8081 {}')
+            services = {kind: kind + '_previous' for kind in ['api', 'web', 'mcp', 'admin']}
+            (directory / 'deploy/github-state.json').write_text(json.dumps({'services': services}))
+            overlay = {'services': {name: {'environment': {}, 'networks': {}} for name in services.values()}}
+            overlay['services'][services['web']]['volumes'] = [
+                {'source': str(directory / 'assets'), 'target': '/app/.output/public/_nuxt'}]
+            overlay['services'][services['admin']]['volumes'] = [
+                {'source': str(directory / 'admin.caddy'), 'target': '/etc/caddy/Caddyfile'},
+                {'source': str(directory / 'admin'), 'target': '/srv/admin'}]
+            overlay['services']['image-cache'] = {
+                'image': '${REDIS_IMAGE:-registry.hub.docker.com/library/redis:8}',
+                'restart': 'unless-stopped',
+                'command': ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '384mb', '--maxmemory-policy', 'allkeys-lru'],
+                'deploy': {'resources': {'limits': {'memory': '512M'}}},
+                'healthcheck': {'test': ['CMD', 'redis-cli', 'ping'], 'interval': '10s', 'timeout': '3s', 'retries': 3},
+            }
+            (directory / 'deploy/rolling.compose.json').write_text(json.dumps(overlay))
+            (directory / 'current-release.env').write_text('SERVER_IMAGE=old\n')
+            (directory / 'live.caddy').write_text('{$WEB_DOMAIN} {\n\treverse_proxy {\n\t\tdynamic a\n\t}\n}\n')
+            obj = deploy.Deployment({'root': root, 'caddy_file': 'live.caddy', 'caddy_container': 'fixture-caddy',
+                                     'compose_file': 'compose.yml', 'project': 'fixture'}, payload())
+            with patch.object(deploy, 'command', return_value='fixture-container'):
+                obj.prepare(archive())
+            candidate = json.loads((obj.directory / 'rolling.compose.json').read_text())
+            cmd = candidate['services']['image-cache']['command']
+            self.assertEqual(cmd[cmd.index('--maxmemory') + 1], '192mb')
+            self.assertEqual(candidate['services']['image-cache']['deploy']['resources']['limits']['memory'], '256M')
 
 
 class DesktopApiActions(unittest.TestCase):

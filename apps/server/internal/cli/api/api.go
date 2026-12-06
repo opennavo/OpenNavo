@@ -109,7 +109,7 @@ func run(ctx context.Context) error {
 	adminService.InvalidateShareImages = func(ctx context.Context, token string) (string, error) {
 		return (&urlnotify.Notifier{Store: st, Config: cfg, Logger: logger}).QueueShareImagePurgeWithWarning(ctx, token)
 	}
-	snapshots := &snapshot.Service{Store: st, Objects: assets.S3Objects{Client: objects}, Purge: func(ctx context.Context, prefixes []string) error {
+	snapshots := &snapshot.Service{Store: st, Cache: cacheBackend, Objects: assets.S3Objects{Client: objects}, Purge: func(ctx context.Context, prefixes []string) error {
 		return (&urlnotify.Notifier{Store: st, Config: cfg, Logger: logger}).PurgeSnapshots(ctx, prefixes)
 	}}
 	adminService.Snapshots = snapshots

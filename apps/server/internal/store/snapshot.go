@@ -75,7 +75,7 @@ func (s *Store) SnapshotPackages(ctx context.Context, locale string) ([]PublicPa
 }
 func (s *Store) SnapshotCategories(ctx context.Context) ([]SnapshotCategory, error) {
 	var rows []struct{ Data json.RawMessage }
-	err := s.DB.WithContext(ctx).Raw(`SELECT jsonb_build_object('slug',c.slug,'parent',p.slug,'sourceLocale',c.source_locale,'icon',c.icon,'sort',c.sort,'hiddenByDefault',c.hidden_by_default,'appliesTo',c.applies_to,'name',COALESCE((SELECT jsonb_object_agg(t.locale,t.name) FROM category_i18n t WHERE t.category_id=c.id AND NULLIF(t.name,'') IS NOT NULL),'{}'::jsonb)) AS data FROM categories c LEFT JOIN categories p ON p.id=c.parent_id WHERE ` + publicCategoryVisible + ` ORDER BY c.sort,c.id`).Scan(&rows).Error
+	err := s.DB.WithContext(ctx).Raw(subtreeCategoryKindsCTE + ` SELECT jsonb_build_object('slug',c.slug,'parent',p.slug,'sourceLocale',c.source_locale,'icon',c.icon,'sort',c.sort,'hiddenByDefault',c.hidden_by_default,'appliesTo',c.applies_to,'name',COALESCE((SELECT jsonb_object_agg(t.locale,t.name) FROM category_i18n t WHERE t.category_id=c.id AND NULLIF(t.name,'') IS NOT NULL),'{}'::jsonb)) AS data FROM categories c LEFT JOIN subtree_kinds sk ON sk.ancestor=c.id LEFT JOIN categories p ON p.id=c.parent_id WHERE ` + subtreeCategoryVisible + ` ORDER BY c.sort,c.id`).Scan(&rows).Error
 	out := []SnapshotCategory{}
 	for _, row := range rows {
 		var c SnapshotCategory

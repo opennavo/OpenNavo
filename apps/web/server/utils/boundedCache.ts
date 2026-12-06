@@ -1,6 +1,7 @@
 import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
 import type { Driver } from 'unstorage';
+import { restoreSiteStylesInCacheValue, stripSiteStylesFromCacheValue } from './siteStyles';
 
 // Storage ceiling for cached pages. Version history stays fresh for six hours and stale for eighteen
 // (21600 + 64800). App overview pages advertise only five minutes of stale (#237); this retention is
@@ -49,6 +50,13 @@ async function decode(key: string, value: Awaited<ReturnType<Driver['getItem']>>
       // A damaged/oversized compressed value is a miss; Nitro can repopulate the same key.
       return null;
     }
+  }
+  if (typeof value === 'string') {
+    const restored = restoreSiteStylesInCacheValue(value);
+    if (restored === null || Buffer.byteLength(restored, 'utf8') > MAX_CACHE_ENTRY_BYTES) {
+      return null;
+    }
+    value = restored;
   }
   const deadline = responseDeadline(key, value);
   return deadline !== undefined && Date.now() >= deadline ? null : value;
@@ -121,11 +129,12 @@ export function boundedCache(driver: Driver, namespace = ''): Driver {
             : ceiling;
         const ttl =
           deadline === undefined ? requestedTtl : Math.min(requestedTtl, Math.ceil((deadline - Date.now()) / 1000));
-        // Level 1 favors CPU headroom. Async zlib runs in the worker pool, not on the SSR thread.
-        // Keep small/incompressible values as-is; readers accept both formats during migration.
+        // Async zlib runs in the worker pool, not on the SSR thread. Deduplicate the shared
+        // inlined site stylesheet before gzipping so every page does not store its own 100 KiB copy.
         let stored = value;
         if (compressible(key)) {
-          const encoded = GZIP_PREFIX + (await compress(value, { level: 1 })).toString('base64');
+          const compact = stripSiteStylesFromCacheValue(value);
+          const encoded = GZIP_PREFIX + (await compress(compact, { level: 6 })).toString('base64');
           if (Buffer.byteLength(encoded) < Buffer.byteLength(value)) stored = encoded;
         }
         await driver.setItem?.(key, stored, { ...options, ttl });

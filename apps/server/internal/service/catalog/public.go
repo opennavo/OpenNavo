@@ -382,16 +382,13 @@ func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) 
 		if err = json.Unmarshal(shots, &d.Screenshots); err != nil {
 			return d, err
 		}
-		releases, err := s.ReleasePage(ctx, kind, token, locale, 1, 1, false)
+		releaseCount, releaseStats, latestRelease, err := s.releaseOverview(ctx, p.ID, kind, token, locale)
 		if err != nil {
 			return d, err
 		}
-		d.ReleaseCount = releases.Total
-		d.ReleaseStats = &releases.Stats
-		if len(releases.Records) > 0 {
-			entry := releases.Records[0]
-			d.LatestRelease = &entry
-		}
+		d.ReleaseCount = releaseCount
+		d.ReleaseStats = &releaseStats
+		d.LatestRelease = latestRelease
 		if err := s.normalizedFacts(ctx, &d, p, locale); err != nil {
 			return d, err
 		}

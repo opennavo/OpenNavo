@@ -69,6 +69,8 @@ DRAIN_POLL_TIMEOUT_SECONDS = 90
 ROLLBACK_DRAIN_TIMEOUT_SECONDS = 30
 PUBLIC_MCP_BEGIN = '# BEGIN opennavo public-mcp'
 PUBLIC_MCP_END = '# END opennavo public-mcp'
+WEB_ASSETS_BEGIN = '# BEGIN opennavo web-assets'
+WEB_ASSETS_END = '# END opennavo web-assets'
 PUBLIC_MCP_PROXY_IP = '172.30.80.3'
 PUBLIC_MCP_PROXY_IP_ALT = '172.30.80.4'
 PUBLIC_MCP_PROXY_IP_TOKEN = '${PUBLIC_MCP_PROXY_IP:-' + PUBLIC_MCP_PROXY_IP + '}/32'
@@ -841,6 +843,108 @@ def install_public_mcp_route(source, alias):
     return source[:block_start] + block_with_route + source[block_end:]
 
 
+def _parse_volume_mount(entry):
+    """Return (source, target, mode) for a Compose dict or short-syntax string volume entry."""
+    if isinstance(entry, dict):
+        return entry.get('source'), entry.get('target'), ('ro' if entry.get('read_only') else '')
+    if isinstance(entry, str):
+        parts = entry.split(':')
+        if len(parts) == 2:
+            return parts[0], parts[1], ''
+        if len(parts) == 3:
+            return parts[0], parts[1], parts[2]
+    return None, None, ''
+
+
+def web_assets_route(alias):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', alias):
+        raise ValueError('invalid web-assets proxy alias')
+    return (f'{WEB_ASSETS_BEGIN}\n'
+            '\t@webAssets {\n'
+            '\t\tpath /_nuxt/*\n'
+            '\t\tnot path /_nuxt/builds /_nuxt/builds/*\n'
+            '\t}\n'
+            '\thandle @webAssets {\n'
+            f'\t\treverse_proxy {alias}:8082\n'
+            '\t}\n'
+            f'{WEB_ASSETS_END}\n')
+
+
+def install_web_assets_route(source, alias):
+    """Install the static /_nuxt/* route in WEB_DOMAIN before its catch-all SSR proxy."""
+    block_start, block_end = _caddy_site_block(
+        source, r'^[ \t]*(?:(?:https?://)?\{\$WEB_DOMAIN\})[ \t]*\{[ \t]*$')
+    block = source[block_start:block_end]
+    if block.count(WEB_ASSETS_BEGIN) != block.count(WEB_ASSETS_END):
+        raise ValueError('web-assets Caddy route markers are unbalanced')
+    markers = list(re.finditer(
+        re.escape(WEB_ASSETS_BEGIN) + r'.*?' + re.escape(WEB_ASSETS_END) + r'\n?',
+        block, re.S))
+    if len(markers) > 1:
+        raise ValueError('web-assets Caddy route is ambiguous')
+    block_without_route = (block[:markers[0].start()] + block[markers[0].end():]) if markers else block
+    proxies = []
+    depth = 0
+    position = 0
+    for line in block_without_route.splitlines(keepends=True):
+        syntax = re.sub(r'\{\$[A-Za-z_][A-Za-z0-9_]*\}', '', line)
+        if depth == 1 and re.fullmatch(r'[ \t]*reverse_proxy[ \t]*\{[ \t]*(?:#.*)?(?:\r?\n)?', line):
+            proxies.append(position)
+        depth += syntax.count('{') - syntax.count('}')
+        position += len(line)
+    if len(proxies) != 1:
+        raise ValueError('WEB_DOMAIN Caddy catch-all reverse_proxy is missing or ambiguous')
+    route = web_assets_route(alias)
+    insertion = proxies[0]
+    block_with_route = block_without_route[:insertion] + route + block_without_route[insertion:]
+    return source[:block_start] + block_with_route + source[block_end:]
+
+
+def web_assets_listener():
+    return (f'{WEB_ASSETS_BEGIN}\n'
+            ':8082 {\n'
+            '\t@validNuxtAsset {\n'
+            '\t\tpath_regexp ^/_nuxt/[A-Za-z0-9_-][A-Za-z0-9._-]*$\n'
+            '\t\tnot path *.br *.gz\n'
+            '\t}\n'
+            '\thandle @validNuxtAsset {\n'
+            '\t\turi strip_prefix /_nuxt\n'
+            '\t\troot * /srv/web-assets\n'
+            '\t\t@assetExists file {\n'
+            '\t\t\ttry_files {path}\n'
+            '\t\t}\n'
+            '\t\thandle @assetExists {\n'
+            '\t\t\theader Cache-Control "public, max-age=31536000, immutable"\n'
+            '\t\t\tfile_server {\n'
+            '\t\t\t\tprecompressed br gzip\n'
+            '\t\t\t}\n'
+            '\t\t}\n'
+            '\t\thandle {\n'
+            '\t\t\trespond 404\n'
+            '\t\t}\n'
+            '\t}\n'
+            '\thandle {\n'
+            '\t\trespond 404\n'
+            '\t}\n'
+            '}\n'
+            f'{WEB_ASSETS_END}\n')
+
+
+def install_web_assets_listener(source):
+    """Ensure Caddyfile.admin exposes the :8082 static /_nuxt/* listener."""
+    if source.count(WEB_ASSETS_BEGIN) != source.count(WEB_ASSETS_END):
+        raise ValueError('web-assets listener markers are unbalanced')
+    markers = list(re.finditer(
+        re.escape(WEB_ASSETS_BEGIN) + r'.*?' + re.escape(WEB_ASSETS_END) + r'\n?',
+        source, re.S))
+    if len(markers) > 1:
+        raise ValueError('web-assets listener is ambiguous')
+    cleaned = (source[:markers[0].start()] + source[markers[0].end():]) if markers else source
+    cleaned = cleaned.rstrip()
+    prefix = (cleaned + '\n\n') if cleaned else ''
+    return prefix + web_assets_listener()
+
+
 def monitoring_targets(source, services):
     """Replace only simple API/web scrape jobs; preserve globals, rules and unrelated jobs.
 
@@ -1225,9 +1329,15 @@ class Deployment:
             if kind != 'admin':
                 image_kind = 'server' if kind == 'api' else 'mcp' if kind == 'public-mcp' else kind
                 service['image'] = self.payload['images'][image_kind]
-            for mount in service.get('volumes', []):
-                if isinstance(mount, dict) and '/releases/' in mount.get('source', ''):
-                    mount['source'] = str(self.directory / Path(mount['source']).name)
+            volumes = service.get('volumes', [])
+            for index, mount in enumerate(volumes):
+                src, tgt, mode = _parse_volume_mount(mount)
+                if src and '/releases/' in src:
+                    new_src = str(self.directory / Path(src).name)
+                    if isinstance(mount, dict):
+                        mount['source'] = new_src
+                    elif isinstance(mount, str) and tgt:
+                        volumes[index] = f'{new_src}:{tgt}:{mode}' if mode else f'{new_src}:{tgt}'
             service.setdefault('labels', {})['org.opencontainers.image.revision'] = self.payload['sha']
             if kind == 'web':
                 service.setdefault('deploy', {})['replicas'] = self.web_replicas
@@ -1273,6 +1383,44 @@ class Deployment:
             routes = routes.replace(old, replacement)
         routes = install_public_mcp_route(
             routes, self.aliases.get('public-mcp-proxy', 'public-mcp-proxy-' + self.release))
+        admin_service = overlay['services'][self.services['admin']]
+        admin_static_alias = next(
+            (alias for alias in (admin_service.get('networks', {}).get('proxy') or {}).get('aliases', [])
+             if alias.startswith('admin-static-')),
+            None)
+        if admin_static_alias:
+            raw_admin_volumes = admin_service.get('volumes', [])
+            rewritten_volumes = []
+            has_web_assets = False
+            for mount in raw_admin_volumes:
+                _, tgt, _ = _parse_volume_mount(mount)
+                if tgt == '/etc/caddy/Caddyfile':
+                    rewritten_volumes.append({
+                        'type': 'bind',
+                        'source': str(self.directory / 'Caddyfile.admin'),
+                        'target': '/etc/caddy/Caddyfile',
+                        'read_only': True,
+                    })
+                elif tgt == '/srv/web-assets':
+                    if not has_web_assets:
+                        rewritten_volumes.append({
+                            'type': 'bind',
+                            'source': str(self.directory / 'web-assets'),
+                            'target': '/srv/web-assets',
+                            'read_only': True,
+                        })
+                        has_web_assets = True
+                else:
+                    rewritten_volumes.append(mount)
+            if not has_web_assets:
+                rewritten_volumes.append({
+                    'type': 'bind',
+                    'source': str(self.directory / 'web-assets'),
+                    'target': '/srv/web-assets',
+                    'read_only': True,
+                })
+            admin_service['volumes'] = rewritten_volumes
+            routes = install_web_assets_route(routes, admin_static_alias)
         routes = re.sub(r'X-OpenNavo-Release "[^"]+"', f'X-OpenNavo-Release "{self.payload["sha"][:12]}"', routes)
         overlay['services'].setdefault('worker', {})['image'] = self.payload['images']['server']
         # The cache notifier must follow the new web service when the previous release retires.
@@ -1281,13 +1429,14 @@ class Deployment:
             for old, replacement in {**self.aliases, self.state['services']['web']: self.services['web']}.items():
                 worker_env['WEB_INTERNAL_URL'] = worker_env['WEB_INTERNAL_URL'].replace(old, replacement)
         # Disposable isolated OG storage. Also provision it on existing hosts whose base compose
-        # predates this service; no ports/volumes and no changes to business Redis.
-        overlay['services'].setdefault('image-cache', {
+        # predates this service, and update existing overlays to the current cap; no ports/volumes
+        # and no changes to business Redis.
+        image_cache = overlay['services'].setdefault('image-cache', {
             'image': '${REDIS_IMAGE:-registry.hub.docker.com/library/redis:8}',
             'restart': 'unless-stopped',
-            'command': ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '384mb', '--maxmemory-policy', 'allkeys-lru'],
-            'deploy': {'resources': {'limits': {'memory': '512M'}}},
             'healthcheck': {'test': ['CMD', 'redis-cli', 'ping'], 'interval': '10s', 'timeout': '3s', 'retries': 3}})
+        image_cache['command'] = ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '192mb', '--maxmemory-policy', 'allkeys-lru']
+        image_cache.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '256M'
         overlay['services'][self.services['web']].setdefault('environment', {})['NUXT_IMAGE_REDIS_URL'] = 'redis://image-cache:6379/0'
         # Optional pvuv.ai crawler reporting. The token is host configuration, so it is interpolated
         # from the env file at compose time; an unset token leaves the reporting plugin disabled.
@@ -1308,8 +1457,16 @@ class Deployment:
         old_admin = overlay['services'][self.state['services']['admin']]
         old_web = overlay['services'][self.state['services']['web']]
         def mount_source(service, target):
-            return Path(next(m['source'] for m in service['volumes'] if m['target'] == target))
-        shutil.copyfile(mount_source(old_admin, '/etc/caddy/Caddyfile'), self.directory / 'Caddyfile.admin')
+            for entry in service.get('volumes', []):
+                src, tgt, _ = _parse_volume_mount(entry)
+                if tgt == target and src:
+                    resolved = Path(src)
+                    return resolved if resolved.is_absolute() else (self.root / resolved)
+            raise KeyError(f'missing volume mount for target {target}')
+        admin_caddy = mount_source(old_admin, '/etc/caddy/Caddyfile').read_text()
+        if admin_static_alias:
+            admin_caddy = install_web_assets_listener(admin_caddy)
+        (self.directory / 'Caddyfile.admin').write_text(admin_caddy)
         extract_admin(archive, self.directory / 'admin')
         old_assets = mount_source(old_admin, '/srv/admin') / 'assets'
         if old_assets.exists():

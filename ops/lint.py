@@ -22,11 +22,17 @@ assert services['api']['environment']['CACHE_REDIS_URL'] == 'redis://web-cache:6
 assert services['web']['depends_on']['web-cache']['condition'] == 'service_healthy'
 cache_command = services['web-cache']['command']
 assert cache_command[cache_command.index('--maxmemory-policy') + 1] == 'allkeys-lru'
-assert cache_command[cache_command.index('--maxmemory') + 1] == '768mb'
+assert cache_command[cache_command.index('--maxmemory') + 1] == '1280mb'
 assert not services['web-cache'].get('ports')
+image_cache_command = services['image-cache']['command']
+assert image_cache_command[image_cache_command.index('--maxmemory-policy') + 1] == 'allkeys-lru'
+assert image_cache_command[image_cache_command.index('--maxmemory') + 1] == '192mb'
 business_command = services['redis']['command']
 assert business_command[business_command.index('--maxmemory-policy') + 1] == 'noeviction'
-assert business_command[business_command.index('--maxmemory') + 1] == '1024mb'
+assert business_command[business_command.index('--maxmemory') + 1] == '256mb'
+postgres_command = services['postgres']['command']
+assert 'jit=off' in postgres_command
+assert 'shared_buffers=512MB' in postgres_command
 
 mcp_spec = importlib.util.spec_from_file_location('mcp_verification', ROOT / 'ops/verify-mcp.py')
 mcp_verification = importlib.util.module_from_spec(mcp_spec)
@@ -100,9 +106,19 @@ with tempfile.TemporaryDirectory() as directory:
         installed = deploy.install_public_mcp_route(fixture, 'public-mcp-proxy-lint')
         assert installed.count('@publicMcp path /mcp') == 1
         assert deploy.install_public_mcp_route(installed, 'public-mcp-proxy-lint') == installed
+        installed = deploy.install_web_assets_route(installed, 'admin-static-lint')
+        assert installed.count('handle @webAssets {') == 1
+        assert 'not path /_nuxt/builds /_nuxt/builds/*' in installed
+        assert deploy.install_web_assets_route(installed, 'admin-static-lint') == installed
         (Path(directory) / 'Caddyfile').write_text(installed)
         verification.run(['docker', 'run', '--rm', '-v', directory + ':/etc/caddy:ro',
             '-e', 'WEB_DOMAIN', '-e', 'API_DOMAIN', '-e', 'ADMIN_DOMAIN', '-e', 'PUBLIC_BASE_URL', '-e', 'CADDY_GLOBAL_OPTIONS',
             'registry.hub.docker.com/library/caddy:2.11.6-alpine', 'caddy', 'validate',
             '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'], capture=False)
+    admin_caddy = deploy.install_web_assets_listener(':8081 {\n\troot * /srv/admin\n\tfile_server\n}\n')
+    assert deploy.install_web_assets_listener(admin_caddy) == admin_caddy
+    (Path(directory) / 'Caddyfile.admin').write_text(admin_caddy)
+    verification.run(['docker', 'run', '--rm', '-v', directory + ':/etc/caddy:ro',
+        'registry.hub.docker.com/library/caddy:2.11.6-alpine', 'caddy', 'validate',
+        '--config', '/etc/caddy/Caddyfile.admin', '--adapter', 'caddyfile'], capture=False)
 print('deployment configuration, shell scripts, collection safety and alert rules: passed')

@@ -37,20 +37,27 @@ type IndexRow struct {
 	TextUpdatedAt map[string]time.Time
 }
 
+// goTrimSpaceUnicodeChars matches the exact 25 Unicode code points stripped by Go's strings.TrimSpace
+// (unicode.IsSpace), independent of PostgreSQL's LC_CTYPE / glibc wctype("space") tables.
+const goTrimSpaceUnicodeChars = `U&'\0009\000A\000B\000C\000D\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'`
+
 const indexOverviewColumns = `p.id,p.kind,p.token,p.name,p.version,p.source_locale,p.installs_30d AS installs30d,COALESCE(p.rank_30d,0) AS rank30d,p.first_seen_at,p.updated_at,p.is_font,
  COALESCE(NULLIF(btrim(si.summary),''),p.desc_en,'') AS summary,
- COALESCE(si.description,'') AS description,
+ CASE WHEN NULLIF(btrim(si.description,` + goTrimSpaceUnicodeChars + `),'') IS NOT NULL THEN '1' ELSE '' END AS description,
  EXISTS(SELECT 1 FROM package_screenshots sc WHERE sc.package_id=p.id) AS has_substantive_content,
  COALESCE(NULLIF(si.display_name,''),p.name) AS display_name,
  COALESCE(m.hidden,false) AS hidden,COALESCE(m.private,false) AS private,p.disabled,p.deprecated,p.stale_disabled AS stale,
- (p.min_macos IS NOT NULL OR p.raw->'depends_on'->'macos' IS NOT NULL) AS has_requirements,
+ (p.min_macos IS NOT NULL OR p.dependencies->'dependsOn'->'macos' IS NOT NULL OR (p.dependencies='{}'::jsonb AND p.raw->'depends_on'->'macos' IS NOT NULL)) AS has_requirements,
  COALESCE(m.index_override,'auto') AS override,m.index_override_reason AS override_reason,m.index_override_at AS override_at,
- COALESCE((SELECT json_object_agg(t.locale,t.updated_at) FROM package_i18n t WHERE t.package_id=p.id AND NULLIF(btrim(t.summary),'') IS NOT NULL AND t.status IN ('source','machine','manual')),'{}')::text AS text_times,
- COALESCE((SELECT json_agg(t.locale) FROM package_i18n t WHERE t.package_id=p.id
- AND NULLIF(btrim(t.summary),'') IS NOT NULL AND NULLIF(btrim(t.description),'') IS NOT NULL
- AND t.status IN ('source','machine','manual') AND t.source_hash ~ '^[0-9a-f]{64}$'),'[]')::text AS ready_languages
+ COALESCE(ti.text_times,'{}')::text AS text_times,
+ COALESCE(ti.ready_languages,'[]')::text AS ready_languages
 `
-const indexJoins = ` FROM packages p LEFT JOIN package_meta m ON m.package_id=p.id LEFT JOIN package_i18n si ON si.package_id=p.id AND si.locale=p.source_locale`
+const indexJoins = ` FROM packages p LEFT JOIN package_meta m ON m.package_id=p.id LEFT JOIN package_i18n si ON si.package_id=p.id AND si.locale=p.source_locale LEFT JOIN LATERAL (
+ SELECT
+  json_object_agg(t.locale,t.updated_at) FILTER (WHERE NULLIF(btrim(t.summary),'') IS NOT NULL AND t.status IN ('source','machine','manual')) AS text_times,
+  json_agg(t.locale) FILTER (WHERE NULLIF(btrim(t.summary),'') IS NOT NULL AND NULLIF(btrim(t.description),'') IS NOT NULL AND t.status IN ('source','machine','manual') AND t.source_hash ~ '^[0-9a-f]{64}$') AS ready_languages
+ FROM package_i18n t WHERE t.package_id=p.id
+) ti ON TRUE`
 const indexOverviewSelect = `SELECT ` + indexOverviewColumns + indexJoins
 
 // Detail/sitemap readers also need dependency and timestamp facts. Overview-only

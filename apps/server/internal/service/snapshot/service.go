@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/opennavo/opennavo/server/gen/publicapi"
+	"github.com/opennavo/opennavo/server/internal/cache"
 	"github.com/opennavo/opennavo/server/internal/domain"
 	"github.com/opennavo/opennavo/server/internal/homebrew"
 	"github.com/opennavo/opennavo/server/internal/pinyin"
@@ -40,12 +41,17 @@ type Objects interface {
 }
 type Service struct {
 	Store   *store.Store
+	Cache   cache.Backend
 	Objects Objects
 	Now     func() time.Time
 	Purge   func(context.Context, []string) error
 	// SelfCheck verifies that a new bundle publishes no private token; tests replace it to prove
 	// that a failing check blocks the revocation instead of acknowledging it.
 	SelfCheck func(Bundle, []string) (string, bool)
+
+	// Optional hooks used by unit tests to fence link catalog refills without a live database.
+	linkGeneration func(context.Context) (int64, error)
+	loadLinksFn    func(context.Context) (CatalogLinks, int64, error)
 }
 type Document struct {
 	FormatVersion int                      `json:"formatVersion"`
