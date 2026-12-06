@@ -27,7 +27,7 @@ func (c *countingBackend) Save(ctx context.Context, key string, data []byte, ttl
 
 func TestLinkCatalogCacheIgnoresUnrelatedCaskEditsAndFencesWithdrawals(t *testing.T) {
 	ctx := context.Background()
-	st := testutil.NewSEOStore(t)
+	st := testutil.NewStore(t)
 
 	require.NoError(t, st.DB.Exec(`INSERT INTO packages(id,kind,token,full_token,tap,name,version,version_base,source_locale,raw,raw_hash)
  VALUES(801,'cask','unrelated-cask','unrelated-cask','homebrew/cask','Unrelated Cask','1.0','1.0','en-US','{}','fixture')`).Error)
