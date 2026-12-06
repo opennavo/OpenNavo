@@ -1,3 +1,5 @@
+import { registerSiteStyle, renderSiteStyleTag } from '../utils/siteStyles';
+
 // Nuxt 4.5/Vite 8 currently emits an empty SSR styles map for this app. Inline the
 // single combined stylesheet instead. It includes client-only/route styles too,
 // so navigating never needs to load (or inject a second copy of) the stylesheet.
@@ -8,7 +10,10 @@ export default defineNitroPlugin(async nitroApp => {
   for (const key of await storage.getKeys()) {
     if (!key.endsWith('.css')) continue;
     const css = await storage.getItem<string>(key);
-    if (typeof css === 'string') styles.set(key, css);
+    if (typeof css === 'string') {
+      styles.set(key, css);
+      registerSiteStyle(key, css);
+    }
   }
 
   nitroApp.hooks.hook('render:html', html => {
@@ -22,7 +27,7 @@ export default defineNitroPlugin(async nitroApp => {
         if (!name || !css) return link;
         if (inlined.has(name)) return '';
         inlined.add(name);
-        return `<style data-site-css="${name}">${css.replace(/<\/style/gi, '<\\/style')}</style>`;
+        return renderSiteStyleTag(name, css);
       })
     );
   });

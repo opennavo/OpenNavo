@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createStorage } from 'unstorage';
 import memoryDriver from 'unstorage/drivers/memory';
 import { boundedCache, MAX_CACHE_ENTRY_BYTES } from '../server/utils/boundedCache';
+import { clearSiteStyles, registerSiteStyle, renderSiteStyleTag } from '../server/utils/siteStyles';
 
 // A synthetic SSR entry with varied links, localized text and serialized payload, about 111KiB.
 const page = JSON.stringify({
@@ -129,6 +130,36 @@ describe('compressed bounded page cache', () => {
       writesMs,
       readsMs
     });
+  });
+
+  it('deduplicates registered site stylesheets across cached HTML pages and fails closed when missing', async () => {
+    const css = Array.from(
+      { length: 1200 },
+      (_, i) => `.on-utility-${i}{display:flex;color:#ff7356;content:"item-${i}"}`
+    ).join('');
+    try {
+      registerSiteStyle('entry.fixture123.css', css);
+      const styledPage = JSON.stringify({
+        value: {
+          code: 200,
+          headers: { 'content-type': 'text/html' },
+          body: `<!doctype html><html><head>${renderSiteStyleTag('entry.fixture123.css', css)}</head><body><h1>App</h1></body></html>`
+        },
+        expires: 1800000000000
+      });
+      const inner = memoryDriver();
+      const cache = boundedCache(inner);
+      await cache.setItem!('nitro:routes:_:styled.json', styledPage, {});
+      const stored = (await inner.getItem('nitro:routes:_:styled.json')) as string;
+      expect(stored.startsWith('gz1:')).toBe(true);
+      expect(Buffer.byteLength(stored)).toBeLessThan(512);
+      expect(await cache.getItem('nitro:routes:_:styled.json')).toBe(styledPage);
+
+      clearSiteStyles();
+      expect(await cache.getItem('nitro:routes:_:styled.json')).toBeNull();
+    } finally {
+      clearSiteStyles();
+    }
   });
 });
 

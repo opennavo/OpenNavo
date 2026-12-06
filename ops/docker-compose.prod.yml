@@ -202,10 +202,10 @@ services:
     # Disposable page cache must not share memory with sessions, rate limits, or Asynq queues.
     image: ${REDIS_IMAGE:-opennavo-redis:local}
     restart: unless-stopped
-    command: ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '768mb', '--maxmemory-policy', 'allkeys-lru']
+    command: ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '1280mb', '--maxmemory-policy', 'allkeys-lru']
     deploy:
       resources:
-        limits: {memory: 1G}
+        limits: {memory: 1536M}
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 30s
@@ -217,10 +217,10 @@ services:
     # Image buffers cannot evict HTML/API entries; no persistence or published port.
     image: ${REDIS_IMAGE:-opennavo-redis:local}
     restart: unless-stopped
-    command: ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '384mb', '--maxmemory-policy', 'allkeys-lru']
+    command: ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '192mb', '--maxmemory-policy', 'allkeys-lru']
     deploy:
       resources:
-        limits: {memory: 512M}
+        limits: {memory: 256M}
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 30s
@@ -257,12 +257,12 @@ services:
       public-mcp: {condition: service_healthy}
   redis:
     image: ${REDIS_IMAGE:-opennavo-redis:local}
-    command: ['redis-server', '--appendonly', 'yes', '--maxmemory', '1024mb', '--maxmemory-policy', 'noeviction']
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory', '256mb', '--maxmemory-policy', 'noeviction']
     restart: unless-stopped
     volumes: [redis-data:/data]
     deploy:
       resources:
-        limits: {memory: 1536M}
+        limits: {memory: 384M}
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 30s
@@ -277,7 +277,20 @@ services:
     # JIT stays off, as on the live host (ALTER SYSTEM, 2026-10-10): with it on,
     # the background declaration trigger compiles its query for every packages
     # insert or artifact update, about 110 ms each.
-    command: ['postgres', '-c', 'jit=off']
+    command:
+      - postgres
+      - -c
+      - jit=off
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=1280MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - wal_buffers=16MB
     environment:
       POSTGRES_DB: opennavo
       POSTGRES_USER: opennavo_migrate

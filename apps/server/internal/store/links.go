@@ -32,6 +32,14 @@ func (s *Store) LinkApps(ctx context.Context, activeOnly bool) ([]LinkApp, error
 	}
 	return s.linkRows(ctx, condition+" ORDER BY p.token")
 }
+
+// LinkCatalogGeneration reads the monotonic transaction counter that advances
+// only when data affecting the public link catalog response changes.
+func (s *Store) LinkCatalogGeneration(ctx context.Context) (int64, error) {
+	var generation int64
+	err := s.DB.WithContext(ctx).Raw("SELECT link_generation FROM catalog_visibility WHERE id=true").Scan(&generation).Error
+	return generation, err
+}
 func (s *Store) linkRows(ctx context.Context, condition string, args ...any) ([]LinkApp, error) {
 	rows, err := s.JSONRows(ctx, linkView+condition, args...)
 	if err != nil {

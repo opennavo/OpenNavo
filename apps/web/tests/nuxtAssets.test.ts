@@ -18,8 +18,14 @@ it('resolves an old hashed file and rejects missing or unsafe names', async () =
   roots.push(root);
   await mkdir(root, { recursive: true });
   await writeFile(join(root, 'BFUXrmnu.js'), 'export default 1;');
+  await writeFile(join(root, '_O-DlTWF.js'), 'export default 2;');
+  await writeFile(join(root, '-chunk12.js'), 'export default 3;');
+  await writeFile(join(root, '.dotfile.js'), 'export default 4;');
   await utimes(join(root, 'BFUXrmnu.js'), new Date(1), new Date(1));
   expect(await resolveNuxtAsset(root, '/_nuxt/BFUXrmnu.js')).toBe(join(root, 'BFUXrmnu.js'));
+  expect(await resolveNuxtAsset(root, '/_nuxt/_O-DlTWF.js')).toBe(join(root, '_O-DlTWF.js'));
+  expect(await resolveNuxtAsset(root, '/_nuxt/-chunk12.js')).toBe(join(root, '-chunk12.js'));
+  expect(await resolveNuxtAsset(root, '/_nuxt/.dotfile.js')).toBeNull();
   expect(await resolveNuxtAsset(root, '/_nuxt/BFUXrmnu.js?v=1#cache-buster')).toBe(join(root, 'BFUXrmnu.js'));
   expect(await resolveNuxtAsset(root, '/_nuxt/missing.js')).toBeNull();
   expect(await resolveNuxtAsset(root, '/_nuxt/../server/index.mjs')).toBeNull();

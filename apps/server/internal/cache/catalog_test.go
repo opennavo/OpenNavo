@@ -51,6 +51,7 @@ func TestCoalescerAppliesQuietBatchesAtOnceAndMergesBursts(t *testing.T) {
 func TestPatternLiteralEscapesGlobMetacharacters(t *testing.T) {
 	require.Equal(t, "visual-studio-code", PatternLiteral("visual-studio-code"))
 	require.Equal(t, `a\*b\?c\[d\]e\\f`, PatternLiteral(`a*b?c[d]e\f`))
+	require.Equal(t, "c:rel:c5:", ReleaseTimelinePrefix)
 }
 
 // limitedBackend mirrors the Redis backend's 512 KiB entry limit.

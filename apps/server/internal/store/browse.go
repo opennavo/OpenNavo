@@ -68,18 +68,43 @@ func (s *Store) BrowseDirectories(ctx context.Context, kind string, locales []st
 	if err != nil {
 		return out, err
 	}
-	for _, locale := range locales {
-		var names []struct {
-			ID          int64
-			DisplayName string
-		}
-		if err := s.DB.WithContext(ctx).Raw(`SELECT p.id,COALESCE(NULLIF(i.display_name,''),p.name) AS display_name FROM packages p
- LEFT JOIN LATERAL(SELECT t.display_name FROM package_i18n t CROSS JOIN(SELECT ?::text requested) lang WHERE t.package_id=p.id AND NULLIF(t.display_name,'') IS NOT NULL AND t.locale IN(lang.requested,p.source_locale,'en-US') ORDER BY `+publicLocaleOrder+` LIMIT 1)i ON true WHERE p.kind IN('cask','link') AND p.removed_at IS NULL`, locale).Scan(&names).Error; err != nil {
+	if len(locales) == 0 {
+		return out, nil
+	}
+	var localized []struct {
+		PackageID   int64
+		Locale      string
+		DisplayName string
+	}
+	if len(rows) > 0 {
+		if err := s.DB.WithContext(ctx).Raw(`SELECT t.package_id,t.locale,t.display_name FROM package_i18n t JOIN packages p ON p.id=t.package_id LEFT JOIN package_meta m ON m.package_id=p.id WHERE p.kind IN('cask','link') AND p.removed_at IS NULL AND ` + condition + ` AND NULLIF(t.display_name,'') IS NOT NULL`).Scan(&localized).Error; err != nil {
 			return out, err
 		}
-		byID := map[int64]string{}
-		for _, v := range names {
-			byID[v.ID] = v.DisplayName
+	}
+	byPkgLocale := make(map[int64]map[string]string, len(rows))
+	for _, entry := range localized {
+		m := byPkgLocale[entry.PackageID]
+		if m == nil {
+			m = map[string]string{}
+			byPkgLocale[entry.PackageID] = m
+		}
+		m[entry.Locale] = entry.DisplayName
+	}
+	for _, locale := range locales {
+		byID := make(map[int64]string, len(rows))
+		for _, row := range rows {
+			name := row.Name
+			if m := byPkgLocale[row.ID]; m != nil {
+				// Match publicLocaleOrder: requested -> en-US -> source_locale -> p.name.
+				if v, ok := m[locale]; ok && v != "" {
+					name = v
+				} else if v, ok := m["en-US"]; ok && v != "" {
+					name = v
+				} else if v, ok := m[row.SourceLocale]; ok && v != "" {
+					name = v
+				}
+			}
+			byID[row.ID] = name
 		}
 		out[locale] = browseDirectory(rows, byID, locale, policy)
 	}

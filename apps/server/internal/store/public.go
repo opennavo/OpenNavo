@@ -157,6 +157,23 @@ const publicJoins = ` FROM packages p LEFT JOIN package_meta m ON m.package_id=p
 const publicReadable = `NOT COALESCE(m.private,false)`
 const publicVisible = `p.kind='cask' AND p.removed_at IS NULL AND ` + publicReadable + ` AND NOT COALESCE(m.hidden,false)`
 
+const subtreeCategoryKindsCTE = `WITH RECURSIVE descendants AS (
+ SELECT id AS ancestor, id FROM categories
+ UNION ALL
+ SELECT d.ancestor, ch.id FROM descendants d JOIN categories ch ON ch.parent_id = d.id
+),
+subtree_kinds AS (
+ SELECT d.ancestor,
+  bool_or(p.kind <> 'link') AS has_non_link,
+  bool_or(p.kind = 'cask') AS has_cask
+ FROM descendants d
+ JOIN package_categories pc ON pc.category_id = d.id
+ JOIN packages p ON p.id = pc.package_id
+ GROUP BY d.ancestor
+)`
+
+const subtreeCategoryVisible = `c.visible AND (NOT COALESCE(sk.has_non_link, false) OR COALESCE(sk.has_cask, false)) AND c.applies_to <> 'formula'`
+
 // Empty categories may be curated in advance; subtrees containing only Formula entries do not enter the catalog.
 const publicCategoryVisible = `c.visible AND (NOT EXISTS (WITH RECURSIVE subtree AS (SELECT c.id UNION ALL SELECT child.id FROM categories child JOIN subtree parent ON child.parent_id=parent.id) SELECT 1 FROM package_categories pc JOIN subtree ON subtree.id=pc.category_id JOIN packages legacy_package ON legacy_package.id=pc.package_id WHERE legacy_package.kind<>'link') OR EXISTS (WITH RECURSIVE subtree AS (SELECT c.id UNION ALL SELECT child.id FROM categories child JOIN subtree parent ON child.parent_id=parent.id) SELECT 1 FROM package_categories pc JOIN subtree ON subtree.id=pc.category_id JOIN packages cp ON cp.id=pc.package_id WHERE cp.kind='cask')) AND c.applies_to<>'formula'`
 const packageView = `SELECT (to_jsonb(p)-ARRAY['raw','raw_hash','search_text','search_vector']) ||
@@ -274,6 +291,18 @@ func (s *Store) PublicPackage(ctx context.Context, kind, token, locale string) (
 	}
 	return rows[0], nil
 }
+
+func (s *Store) PublicPackageID(ctx context.Context, kind, token string) (int64, error) {
+	if kind == "link" {
+		ctx = domain.WithLinks(ctx, true)
+	}
+	var id int64
+	err := s.DB.WithContext(ctx).Raw(linkSQL(ctx, "SELECT p.id"+publicJoins+" WHERE p.kind='cask' AND "+publicReadable+" AND p.kind=? AND p.token=? AND p.removed_at IS NULL"), kind, token).Scan(&id).Error
+	if err == nil && id == 0 {
+		err = gorm.ErrRecordNotFound
+	}
+	return id, err
+}
 func (s *Store) PublicPackagesByID(ctx context.Context, ids []int64, locale string) ([]PublicPackage, error) {
 	if len(ids) == 0 {
 		return []PublicPackage{}, nil
@@ -294,11 +323,11 @@ func (s *Store) PublicPackagesByID(ctx context.Context, ids []int64, locale stri
 }
 func (s *Store) PublicCategories(ctx context.Context, locale string) ([]PublicCategory, error) {
 	var rows []PublicCategory
-	// Aggregate by ancestor once, avoiding costly JIT compilation triggered by overestimated per-category correlated queries.
-	err := s.DB.WithContext(ctx).Raw(linkSQL(ctx, `WITH RECURSIVE descendants AS(SELECT id ancestor,id FROM categories UNION ALL SELECT d.ancestor,c.id FROM descendants d JOIN categories c ON c.parent_id=d.id),
+	// Aggregate by ancestor once, avoiding costly JIT compilation and per-category recursive subtree scans.
+	err := s.DB.WithContext(ctx).Raw(linkSQL(ctx, subtreeCategoryKindsCTE+`,
 	 counts AS(SELECT d.ancestor,count(DISTINCT pc.package_id) package_count FROM descendants d JOIN package_categories pc ON pc.category_id=d.id JOIN packages p ON p.id=pc.package_id LEFT JOIN package_meta m ON m.package_id=p.id WHERE `+publicVisible+` AND NOT (p.disabled OR p.stale_disabled) GROUP BY d.ancestor)
 	 SELECT c.id,c.source_locale,COALESCE(i.machine_translated,false) machine_translated,c.parent_id,c.slug,c.icon,c.applies_to,c.hidden_by_default,COALESCE(i.name,c.slug) name,i.description,i.seo_title,i.seo_description,COALESCE(counts.package_count,0) package_count
-	 FROM categories c LEFT JOIN LATERAL (SELECT t.* FROM category_i18n t CROSS JOIN (SELECT ?::text requested) lang WHERE NULLIF(t.name,'') IS NOT NULL AND t.category_id=c.id AND t.locale IN (lang.requested,c.source_locale,'en-US') ORDER BY `+publicLocaleOrder+` LIMIT 1) i ON TRUE LEFT JOIN counts ON counts.ancestor=c.id WHERE `+publicCategoryVisible+` ORDER BY c.sort,c.id`), locale).Scan(&rows).Error
+	 FROM categories c LEFT JOIN subtree_kinds sk ON sk.ancestor=c.id LEFT JOIN LATERAL (SELECT t.* FROM category_i18n t CROSS JOIN (SELECT ?::text requested) lang WHERE NULLIF(t.name,'') IS NOT NULL AND t.category_id=c.id AND t.locale IN (lang.requested,c.source_locale,'en-US') ORDER BY `+publicLocaleOrder+` LIMIT 1) i ON TRUE LEFT JOIN counts ON counts.ancestor=c.id WHERE `+subtreeCategoryVisible+` ORDER BY c.sort,c.id`), locale).Scan(&rows).Error
 	return rows, err
 }
 func (s *Store) PublicStats(ctx context.Context) (map[string]int, error) {

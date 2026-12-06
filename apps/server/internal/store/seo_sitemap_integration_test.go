@@ -18,11 +18,30 @@ func TestSitemapFactsAndPolicyFromStorage(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, st.DB.Exec(`INSERT INTO packages(kind,token,full_token,name,version,desc_en,source_locale,installs_30d,rank_30d,is_font,tap,version_base,raw,raw_hash)
  VALUES ('cask','ranked-app','ranked-app','Ranked App','1','A useful app','en-US',50,500,false,'homebrew/cask','1','{}','fixture'),
+ ('cask','whitespace-desc','whitespace-desc','Whitespace Desc','latest','Summary only','en-US',0,NULL,false,'homebrew/cask','latest','{}','fixture'),
+ ('cask','nbsp-desc','nbsp-desc','NBSP Desc','latest','Summary only','en-US',0,NULL,false,'homebrew/cask','latest','{}','fixture'),
  ('cask','font-fixture','font-fixture','Font Fixture','1','A font','en-US',0,NULL,true,'homebrew/cask','1','{}','fixture')`).Error)
+	require.NoError(t, st.DB.Exec(`INSERT INTO package_i18n(package_id,locale,summary,description,status,source_hash,source,source_locale)
+ SELECT id,'en-US','Summary only',E'\n\t\r ','source',repeat('b',64),'human','en-US' FROM packages WHERE token='whitespace-desc'`).Error)
+	require.NoError(t, st.DB.Exec(`INSERT INTO package_i18n(package_id,locale,summary,description,status,source_hash,source,source_locale)
+ SELECT id,'en-US','Summary only',U&'\00A0\202F\3000','source',repeat('c',64),'human','en-US' FROM packages WHERE token='nbsp-desc'`).Error)
 	require.NoError(t, st.DB.Exec(`INSERT INTO package_i18n(package_id,locale,summary,description,status,source_hash,source,source_locale)
  SELECT id,'zh-CN','实用应用','已发布的完整说明','machine',repeat('a',64),'llm','en-US' FROM packages WHERE token='ranked-app'`).Error)
 	p, err := st.IndexPolicy(ctx)
 	require.NoError(t, err)
+	enforced := p
+	enforced.Mode = "enforce"
+	enforced.Scope = "all"
+	for _, token := range []string{"whitespace-desc", "nbsp-desc"} {
+		wsRow, found, rowErr := st.IndexRowByToken(ctx, token)
+		require.NoError(t, rowErr)
+		require.True(t, found)
+		require.Empty(t, wsRow.Description)
+		require.False(t, wsRow.Facts().HasSubstantiveContent)
+		decision := seo.DecidePage(wsRow.Facts(), seo.PageRef{Kind: seo.PageOverview, Locale: "en-US"}, enforced)
+		require.NotEqual(t, seo.IndexableRobots, decision.Robots)
+		require.False(t, decision.InSitemap)
+	}
 	require.Equal(t, 50, p.SitemapMinInstalls)
 	require.Equal(t, 500, p.SitemapNonEnglishTopN)
 	row, found, err := st.IndexRowByToken(ctx, "ranked-app")
