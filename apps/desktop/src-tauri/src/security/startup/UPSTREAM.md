@@ -1,6 +1,6 @@
 # Startup detector provenance
 
-移植自 KnockKnock，Objective-See, LLC，GPL-3.0。
+Ported from KnockKnock, Objective-See, LLC, GPL-3.0.
 Upstream: https://github.com/objective-see/KnockKnock/tree/914f2c0c2d3f058f40b6d98ed303e8a1a6715eb3
 Commit is locked in `upstream.json` with source file SHA-256 hashes.
 Original license: `LICENSE.KnockKnock` (unmodified).
