@@ -70,9 +70,15 @@ pub struct TaskQueue {
     retry_delay: Duration,
     extra_env: Mutex<BTreeMap<String, String>>,
     installer_url: Mutex<Option<String>>,
-    /// Downloads started ahead of a queued cask upgrade (06 §6.3), keyed by task id.
+    /// Downloads started ahead of a queued update (06 §6.3), keyed by task id.
     prefetches: Mutex<HashMap<String, prefetch::Prefetch>>,
     prefetch_wake: Notify,
+    /// Coordinates native archive downloads and installs by cache key so foreground installs never hit `E_BUSY`.
+    native_archives: Arc<native::NativeArchiveCoordinator>,
+    /// Reserves disk space within `CACHE_BUDGET` before native downloads and stage copies start.
+    native_budget: Arc<native::NativeDiskBudget>,
+    /// Bounds concurrent in-memory native archive verification and extraction during background prefetches.
+    native_extract_limit: Arc<tokio::sync::Semaphore>,
     /// Brew processes currently writing Homebrew's shared cache; pty sampling is only attributable when one runs.
     shared_cache: Arc<crate::brew::pty::SharedCache>,
 }
@@ -147,6 +153,13 @@ impl TaskQueue {
             installer_url: Mutex::new(None),
             prefetches: Mutex::new(HashMap::new()),
             prefetch_wake: Notify::new(),
+            native_archives: Arc::new(native::NativeArchiveCoordinator::default()),
+            native_budget: Arc::new(native::NativeDiskBudget::new(
+                crate::updater::transfer::CACHE_BUDGET,
+            )),
+            native_extract_limit: Arc::new(tokio::sync::Semaphore::new(
+                native::NATIVE_PREFETCH_EXTRACT_LIMIT,
+            )),
             shared_cache: Arc::new(crate::brew::pty::SharedCache::default()),
         }))
     }
@@ -1943,6 +1956,7 @@ else:
                     .into(),
                 }),
                 admin: Some(admin.clone()),
+                ..Default::default()
             };
             let tasks = queue
                 .enqueue_many(
@@ -2598,14 +2612,7 @@ else:
         {
             let mut prefetches = queue.prefetches.lock().expect("prefetches");
             for index in 0..10 {
-                prefetches.insert(
-                    format!("held-{index}"),
-                    super::prefetch::Prefetch {
-                        cancel: Arc::new(AtomicBool::new(false)),
-                        gate: Arc::new(tokio::sync::Mutex::new(())),
-                        released: Arc::new(AtomicBool::new(false)),
-                    },
-                );
+                prefetches.insert(format!("held-{index}"), super::prefetch::Prefetch::new());
             }
         }
         let (first_target, first_options) = cask_update("calibre");
@@ -2648,16 +2655,10 @@ else:
                     cancel: Arc::new(AtomicBool::new(false)),
                     gate: worker_gate,
                     released: Arc::new(AtomicBool::new(false)),
+                    cache_budget: Arc::new(Mutex::new(None)),
                 },
             );
-            prefetches.insert(
-                "finished".into(),
-                super::prefetch::Prefetch {
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    gate: Arc::new(tokio::sync::Mutex::new(())),
-                    released: Arc::new(AtomicBool::new(false)),
-                },
-            );
+            prefetches.insert("finished".into(), super::prefetch::Prefetch::new());
         }
         // A worker still winding down keeps its registration, so the window cannot start a replacement on top.
         assert!(queue.abort_prefetch("working"));
@@ -2700,6 +2701,7 @@ else:
                 cancel: Arc::new(AtomicBool::new(false)),
                 gate,
                 released: Arc::new(AtomicBool::new(false)),
+                cache_budget: Arc::new(Mutex::new(None)),
             },
         );
         // The process has not exited yet, so quitting must keep waiting even though no task is running.
@@ -3010,6 +3012,7 @@ else:
                 .into(),
             }),
             admin: None,
+            ..Default::default()
         };
         let tasks = queue
             .enqueue_many(

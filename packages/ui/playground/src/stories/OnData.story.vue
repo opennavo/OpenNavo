@@ -189,7 +189,7 @@ const menu = [
             { kind: 'formula', token: 'node', name: 'node' },
             { kind: 'formula', token: 'ffmpeg', name: 'ffmpeg' }
           ]"
-          queue-note="brew runs one task at a time"
+          queue-note="Tasks run one at a time"
         />
       </div>
     </StoryRow>

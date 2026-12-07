@@ -1378,7 +1378,7 @@
     "step": "Étape {index} sur {count} : {phase} | Étape {index} sur {count} : {phase}",
     "remaining": "Environ {time} restantes",
     "queue": "En attente",
-    "oneAtATime": "brew exécute une seule tâche à la fois",
+    "oneAtATime": "Les tâches s’exécutent une à la fois",
     "prefetch": {
       "waiting": "En attente de téléchargement",
       "downloading": "Téléchargement en cours",

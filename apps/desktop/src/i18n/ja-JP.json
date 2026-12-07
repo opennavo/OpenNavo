@@ -1378,7 +1378,7 @@
     "step": "全 {count} ステップ中 {index} ステップ目：{phase}",
     "remaining": "残り約 {time}",
     "queue": "キュー待ち",
-    "oneAtATime": "brew は一度に 1 件のタスクしか実行できません",
+    "oneAtATime": "タスクは順番に 1 件ずつ実行されます",
     "prefetch": {
       "waiting": "ダウンロード待ち",
       "downloading": "ダウンロード中",

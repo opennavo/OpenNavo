@@ -16,7 +16,7 @@ pub mod rollback;
 pub mod routing;
 pub mod service;
 pub mod swap;
-mod transfer;
+pub(crate) mod transfer;
 pub use service::Service;
 pub mod types;
 pub mod unsigned;

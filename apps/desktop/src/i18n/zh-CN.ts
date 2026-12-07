@@ -1375,7 +1375,7 @@ export default {
     step: '第 {index} 步，共 {count} 步：{phase}',
     remaining: '剩余约 {time}',
     queue: '排队中',
-    oneAtATime: 'brew 一次只运行一个任务',
+    oneAtATime: '任务按顺序依次执行',
     prefetch: {
       waiting: '等待下载',
       downloading: '正在下载',

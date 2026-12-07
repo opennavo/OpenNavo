@@ -85,54 +85,7 @@ pub async fn prepare(
 ) -> Result<SwapRequest, AppError> {
     prepare_confirmed(candidate, stage, cancel, progress, None).await
 }
-pub async fn prepare_confirmed(
-    candidate: &Candidate,
-    stage: &Stage,
-    cancel: Arc<AtomicBool>,
-    progress: ProgressSink,
-    confirmation: Option<&str>,
-) -> Result<SwapRequest, AppError> {
-    candidate.validate_unsigned_confirmation(confirmation)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(900))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || feed::https(attempt.url().as_str()).is_err() {
-                attempt.error("unsafe update redirect")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?;
-    prepare_confirmed_with_client(candidate, stage, cancel, progress, &client, confirmation).await
-}
-/// The client argument permits a local TLS fixture with its own trust root. There
-/// is no IPC/environment option to disable production transport verification.
-pub async fn prepare_with_client(
-    candidate: &Candidate,
-    stage: &Stage,
-    cancel: Arc<AtomicBool>,
-    progress: ProgressSink,
-    client: &reqwest::Client,
-) -> Result<SwapRequest, AppError> {
-    prepare_confirmed_with_client(candidate, stage, cancel, progress, client, None).await
-}
-pub async fn prepare_confirmed_with_client(
-    candidate: &Candidate,
-    stage: &Stage,
-    cancel: Arc<AtomicBool>,
-    progress: ProgressSink,
-    client: &reqwest::Client,
-    confirmation: Option<&str>,
-) -> Result<SwapRequest, AppError> {
-    candidate.validate_unsigned_confirmation(confirmation)?;
-    let allow_unsigned = confirmation.is_some();
-    if candidate.item.informational_url.is_some() || candidate.item.relaunch_pending {
-        return Err(AppError::new(
-            "E_NOT_INSTALLABLE",
-            "informational_or_pending_update",
-        ));
-    }
-    candidate.validate_identity()?;
+fn archive_spec(candidate: &Candidate) -> Result<(String, Option<u64>, String), AppError> {
     let (url, length, verification) = if let Some(artifact) = &candidate.artifact {
         (
             feed::https(&artifact.file.url)?,
@@ -159,18 +112,193 @@ pub async fn prepare_confirmed_with_client(
             .ok_or_else(|| AppError::new("E_UPDATE_FEED", "missing_eddsa_signature"))?;
         (url, item.length, format!("{key}\n{signature}"))
     };
+    let identity = format!("{url}\n{length:?}\n{verification}");
+    Ok((url, length, identity))
+}
+
+/// Stable cache key matching `transfer::fetch_cached`, so queued prefetches and foreground installs
+/// coordinate on the exact archive file they would lock.
+pub(crate) fn archive_cache_key(candidate: &Candidate) -> Result<String, AppError> {
+    let (_, _, identity) = archive_spec(candidate)?;
+    Ok(super::transfer::cache_key(&identity))
+}
+
+/// Expected archive size from candidate metadata, if declared.
+pub(crate) fn archive_expected_size(candidate: &Candidate) -> Option<u64> {
+    candidate
+        .artifact
+        .as_ref()
+        .and_then(|a| a.file.size)
+        .or_else(|| candidate.feed_item.as_ref().and_then(|i| i.length))
+}
+
+fn default_client() -> Result<reqwest::Client, AppError> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(900))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || feed::https(attempt.url().as_str()).is_err() {
+                attempt.error("unsafe update redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()?)
+}
+
+pub async fn prepare_confirmed(
+    candidate: &Candidate,
+    stage: &Stage,
+    cancel: Arc<AtomicBool>,
+    progress: ProgressSink,
+    confirmation: Option<&str>,
+) -> Result<SwapRequest, AppError> {
+    candidate.validate_unsigned_confirmation(confirmation)?;
+    let client = default_client()?;
+    prepare_confirmed_with_options(
+        candidate,
+        stage,
+        cancel,
+        progress,
+        &client,
+        confirmation,
+        None,
+        None,
+    )
+    .await
+}
+/// The client argument permits a local TLS fixture with its own trust root. There
+/// is no IPC/environment option to disable production transport verification.
+pub async fn prepare_with_client(
+    candidate: &Candidate,
+    stage: &Stage,
+    cancel: Arc<AtomicBool>,
+    progress: ProgressSink,
+    client: &reqwest::Client,
+) -> Result<SwapRequest, AppError> {
+    prepare_confirmed_with_options(candidate, stage, cancel, progress, client, None, None, None)
+        .await
+}
+pub async fn prepare_confirmed_with_client(
+    candidate: &Candidate,
+    stage: &Stage,
+    cancel: Arc<AtomicBool>,
+    progress: ProgressSink,
+    client: &reqwest::Client,
+    confirmation: Option<&str>,
+) -> Result<SwapRequest, AppError> {
+    prepare_confirmed_with_options(
+        candidate,
+        stage,
+        cancel,
+        progress,
+        client,
+        confirmation,
+        None,
+        None,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_confirmed_with_limit(
+    candidate: &Candidate,
+    stage: &Stage,
+    cancel: Arc<AtomicBool>,
+    progress: ProgressSink,
+    client: Option<&reqwest::Client>,
+    confirmation: Option<&str>,
+    extract_limit: Option<&Arc<tokio::sync::Semaphore>>,
+    budget_prune: Option<&super::transfer::BudgetPrune>,
+) -> Result<(SwapRequest, u64), AppError> {
+    candidate.validate_unsigned_confirmation(confirmation)?;
+    let request = if let Some(client) = client {
+        prepare_confirmed_with_options(
+            candidate,
+            stage,
+            cancel,
+            progress,
+            client,
+            confirmation,
+            extract_limit,
+            budget_prune,
+        )
+        .await?
+    } else {
+        let client = default_client()?;
+        prepare_confirmed_with_options(
+            candidate,
+            stage,
+            cancel,
+            progress,
+            &client,
+            confirmation,
+            extract_limit,
+            budget_prune,
+        )
+        .await?
+    };
+    let archive_bytes = stage
+        .cache
+        .lock()
+        .map_err(|_| error("download_cache_lock"))?
+        .as_ref()
+        .map(|cache| cache.len())
+        .transpose()?
+        .unwrap_or(0);
+    Ok((request, archive_bytes))
+}
+#[allow(clippy::too_many_arguments)]
+async fn prepare_confirmed_with_options(
+    candidate: &Candidate,
+    stage: &Stage,
+    cancel: Arc<AtomicBool>,
+    progress: ProgressSink,
+    client: &reqwest::Client,
+    confirmation: Option<&str>,
+    extract_limit: Option<&Arc<tokio::sync::Semaphore>>,
+    budget_prune: Option<&super::transfer::BudgetPrune>,
+) -> Result<SwapRequest, AppError> {
+    candidate.validate_unsigned_confirmation(confirmation)?;
+    let allow_unsigned = confirmation.is_some();
+    if candidate.item.informational_url.is_some() || candidate.item.relaunch_pending {
+        return Err(AppError::new(
+            "E_NOT_INSTALLABLE",
+            "informational_or_pending_update",
+        ));
+    }
+    candidate.validate_identity()?;
+    let (url, length, identity) = archive_spec(candidate)?;
     let path = stage.path.join("archive");
-    let mut cache = super::transfer::fetch(
+    let mut cache = super::transfer::fetch_cached(
         client,
         &url,
-        &format!("{url}\n{length:?}\n{verification}"),
+        &identity,
         length,
         stage.path.parent().ok_or_else(|| error("staging_parent"))?,
-        &path,
         cancel.clone(),
         progress,
+        budget_prune,
     )
     .await?;
+    let _extract_permit = if let Some(limit) = extract_limit {
+        let acquiring = limit.clone().acquire_owned();
+        tokio::pin!(acquiring);
+        Some(loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(AppError::new("E_INTERRUPTED", "update_canceled"));
+            }
+            tokio::select! {
+                permit = &mut acquiring => {
+                    break permit.map_err(|_| error("extract_limit_closed"))?;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        })
+    } else {
+        None
+    };
+    // Only create the private stage copy once permitted to verify and extract, so queued prefetches
+    // never duplicate gigabytes of staging archives while waiting for an extraction slot.
+    cache.copy_to(&path).await?;
     let root = stage.path.clone();
     let source = candidate.clone();
     let (result, cache) = crate::blocking(move || {
