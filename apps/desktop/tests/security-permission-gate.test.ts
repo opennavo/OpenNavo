@@ -100,33 +100,38 @@ describe('security and monitor permission boundaries', () => {
     const monitor = useMonitorStore();
     const subscribe = vi.spyOn(monitor, 'subscribe').mockResolvedValue();
     const unsubscribe = vi.spyOn(monitor, 'unsubscribe').mockResolvedValue();
+    const connections = vi.spyOn(commands, 'monitorConnections');
     const wrapper = mount(MonitorPage, { global: { plugins: [pinia, router, i18n] } });
     await flushPromises();
     expect(subscribe).not.toHaveBeenCalled();
-    expect(wrapper.findComponent({ name: 'MonitorDetailSheet' }).props('module')).toBeNull();
+    expect(connections).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="monitor-detail"]').exists()).toBe(false);
     const permissions = usePermissionsStore();
     permissions.apply({ ...permissions.status!, appManagementSwitch: 'granted', relaunchRequired: false });
     await flushPromises();
     expect(subscribe).toHaveBeenCalledWith('page', expect.any(Array));
+    expect(wrapper.find('[data-testid="monitor-detail"]').exists()).toBe(true);
     unsubscribe.mockClear();
     permissions.apply({ ...permissions.status!, appManagementSwitch: 'denied' });
     await flushPromises();
     expect(unsubscribe).toHaveBeenCalledWith('page');
-    expect(wrapper.findComponent({ name: 'MonitorDetailSheet' }).props('module')).toBeNull();
+    expect(wrapper.find('[data-testid="monitor-detail"]').exists()).toBe(false);
   });
 
   it('lists the monitor modules but shows no readings while locked, though samples exist', async () => {
     const { pinia, router } = await locked('/monitor');
     const wrapper = mount(MonitorPage, { global: { plugins: [pinia, router, i18n] } });
     await vi.waitFor(() =>
-      expect(wrapper.findAll('[data-testid="monitor-cards"] [data-module]').length).toBeGreaterThan(0)
+      expect(wrapper.findAll('[data-testid="monitor-overview-strip"] [data-module]').length).toBeGreaterThan(0)
     );
     // The module-less snapshot brings recent history, and menu bar items keep sampling into the same store.
     expect(useMonitorStore().sample).not.toBeNull();
-    const cards = wrapper.findAll('[data-testid="monitor-cards"] [data-module]');
-    for (const card of cards) expect(card.find('header').text()).toContain('—');
-    expect(wrapper.findComponent({ name: 'MonitorModuleBody' }).exists()).toBe(false);
+    const cards = wrapper.findAll('[data-testid="monitor-overview-strip"] [data-module]');
+    for (const card of cards) expect(card.text()).toContain('—');
+    expect(wrapper.find('[data-testid="monitor-processes"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="monitor-health"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="monitor-health-pill"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="monitor-status-bar"]').exists()).toBe(false);
   });
 
   it('dismissed actions issue no security commands', async () => {

@@ -28,12 +28,19 @@ fn cpu_time_ns(ticks: u64) -> u64 {
     });
     cpu_ticks_to_ns(ticks, numer, denom)
 }
+/// The outermost `.app` bundle containing `path`, or `path` itself when it is not inside a bundle directory.
+fn app_bundle_path(path: &str) -> &str {
+    match path.find(".app/") {
+        Some(index) => &path[..index + 4],
+        None => path,
+    }
+}
 /// The app bundle a process belongs to (the outermost `.app`, so helpers join their app) or else its executable name.
 pub fn group_for(path: Option<&str>, name: &str) -> Group {
     if let Some(path) = path
-        && let Some(end) = path.find(".app/").map(|index| index + 4)
+        && path.contains(".app/")
     {
-        let bundle = &path[..end];
+        let bundle = app_bundle_path(path);
         let label = std::path::Path::new(bundle)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -64,6 +71,7 @@ struct CachedGroup {
     name: Box<str>,
     executable_uuid: Option<[u8; 16]>,
     checked_at: std::time::Instant,
+    path: Option<String>,
     group: Group,
 }
 // A copied executable can keep its Mach-O UUID when exec moves it to another bundle.
@@ -71,7 +79,7 @@ struct CachedGroup {
 const GROUP_PATH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Exec preserves (pid, start), so also check the executable identity already read with rusage.
 #[cfg(target_os = "macos")]
-fn cached_group(
+fn cached_group_with_path(
     cache: &mut std::collections::BTreeMap<u32, CachedGroup>,
     pid: i32,
     started: u64,
@@ -79,7 +87,7 @@ fn cached_group(
     name: &str,
     executable_uuid: Option<[u8; 16]>,
     read_path: impl FnOnce(i32) -> Option<String>,
-) -> Group {
+) -> (Group, Option<String>) {
     let executable_uuid = executable_uuid.filter(|uuid| *uuid != [0; 16]);
     let now = std::time::Instant::now();
     if let Some(cached) = cache.get(&(pid as u32))
@@ -91,7 +99,7 @@ fn cached_group(
             || (executable_uuid.is_some()
                 && now.duration_since(cached.checked_at) < GROUP_PATH_MAX_AGE))
     {
-        return cached.group.clone();
+        return (cached.group.clone(), cached.path.clone());
     }
     // Other users' executables are not looked at: they are grouped by name like the rest of their entry.
     let path = if own_user { read_path(pid) } else { None };
@@ -105,6 +113,7 @@ fn cached_group(
                 name: name.into(),
                 executable_uuid,
                 checked_at: now,
+                path: path.clone(),
                 group: group.clone(),
             },
         );
@@ -112,7 +121,28 @@ fn cached_group(
         // An unreadable identity cannot validate an old group; retry transient path failures too.
         cache.remove(&(pid as u32));
     }
-    group
+    (group, path)
+}
+#[cfg(all(target_os = "macos", test))]
+fn cached_group(
+    cache: &mut std::collections::BTreeMap<u32, CachedGroup>,
+    pid: i32,
+    started: u64,
+    own_user: bool,
+    name: &str,
+    executable_uuid: Option<[u8; 16]>,
+    read_path: impl FnOnce(i32) -> Option<String>,
+) -> Group {
+    cached_group_with_path(
+        cache,
+        pid,
+        started,
+        own_user,
+        name,
+        executable_uuid,
+        read_path,
+    )
+    .0
 }
 #[cfg(target_os = "macos")]
 static GROUPS: std::sync::Mutex<std::collections::BTreeMap<u32, CachedGroup>> =
@@ -278,7 +308,7 @@ pub fn list() -> Option<Vec<RawProcess>> {
                 .as_ref()
                 .is_some_and(|a| a.path.starts_with("/System/Library/"));
         let started = started(&bsd);
-        let group = cached_group(
+        let (group, exec_path) = cached_group_with_path(
             &mut groups,
             pid,
             started,
@@ -287,6 +317,7 @@ pub fn list() -> Option<Vec<RawProcess>> {
             executable_uuid,
             executable_path,
         );
+        let group_key = Some(group.key.to_string());
         output.push(RawProcess {
             started,
             cpu_ns,
@@ -298,6 +329,7 @@ pub fn list() -> Option<Vec<RawProcess>> {
             net_at: None,
             info: ProcessInfo {
                 pid: pid as u32,
+                ppid: bsd.pbi_ppid,
                 name,
                 bundle_id: if own_user {
                     ident.and_then(|a| a.bundle_id)
@@ -305,6 +337,9 @@ pub fn list() -> Option<Vec<RawProcess>> {
                     None
                 },
                 icon_path: None,
+                executable_path: exec_path,
+                started_at: (started > 0).then_some((started / 1000) as i64),
+                group_key,
                 cpu: number(0.0),
                 memory_bytes: memory,
                 disk_read_bytes_per_sec: None,
@@ -340,6 +375,29 @@ pub fn same_user_identity(pid: u32, expected_start: u64) -> bool {
     bsd(pid as i32).is_some_and(|b| {
         b.pbi_uid == unsafe { nix::libc::geteuid() } && started(&b) == expected_start
     })
+}
+#[cfg(target_os = "macos")]
+pub fn reveal_path(target: &RawProcess) -> Result<String, AppError> {
+    let unavailable = || AppError::new("E_MONITOR_UNAVAILABLE", "monitor_reveal_process");
+    if !same_user_identity(target.info.pid, target.started) {
+        return Err(unavailable());
+    }
+    let path = executable_path(target.info.pid as i32)
+        .or_else(|| target.info.executable_path.clone())
+        .ok_or_else(unavailable)?;
+    // Prefer revealing the outermost `.app` bundle when the binary belongs to an application.
+    let resolved = app_bundle_path(&path).to_owned();
+    if !std::path::Path::new(&resolved).exists() {
+        return Err(unavailable());
+    }
+    Ok(resolved)
+}
+#[cfg(not(target_os = "macos"))]
+pub fn reveal_path(_: &RawProcess) -> Result<String, AppError> {
+    Err(AppError::new(
+        "E_MONITOR_UNAVAILABLE",
+        "monitor_reveal_process",
+    ))
 }
 #[cfg(target_os = "macos")]
 pub fn quit(target: &RawProcess) -> Result<(), AppError> {
@@ -500,6 +558,26 @@ mod tests {
                 Some("/Applications/Second.app/Contents/MacOS/helper".into())
             });
         assert_eq!(&*own_user.key, "app:/Applications/Second.app");
+    }
+
+    #[test]
+    fn app_bundle_path_truncates_to_the_outermost_bundle() {
+        assert_eq!(
+            super::app_bundle_path(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper"
+            ),
+            "/Applications/Google Chrome.app"
+        );
+        assert_eq!(
+            super::app_bundle_path("/Applications/App.app"),
+            "/Applications/App.app"
+        );
+        assert_eq!(
+            super::app_bundle_path("/opt/homebrew/bin/tool"),
+            "/opt/homebrew/bin/tool"
+        );
+        // A path that merely mentions ".app" without a bundle directory is not a bundle.
+        assert_eq!(super::app_bundle_path("/tmp/x.app"), "/tmp/x.app");
     }
 
     #[test]

@@ -628,6 +628,7 @@ impl Deltas {
                 other: ratio((usage - readable - finished).max(0.0)),
             })
         });
+        sample.process_count = rows.len() as u32;
         sample.process_groups = Some(top_processes_io(merge_groups(&rows), true, true));
         sample.processes = Some(top_processes_io(
             rows.into_iter().map(|(info, _)| info).collect(),
@@ -665,8 +666,8 @@ fn merge_groups(rows: &[(ProcessInfo, Group)]) -> Vec<ProcessInfo> {
         sum.map(number)
     };
     by_key
-        .into_values()
-        .filter_map(|(label, members)| {
+        .into_iter()
+        .filter_map(|(key, (label, members))| {
             let main = members
                 .iter()
                 .copied()
@@ -674,6 +675,7 @@ fn merge_groups(rows: &[(ProcessInfo, Group)]) -> Vec<ProcessInfo> {
                 .max_by(|a, b| heavier(a, b));
             let lead = main.or_else(|| members.iter().copied().max_by(|a, b| heavier(a, b)))?;
             let mut merged = lead.clone();
+            merged.group_key = Some(key.to_string());
             merged.count = members.len() as u32;
             if members.len() > 1 {
                 if main.is_none() {
@@ -746,6 +748,7 @@ pub fn empty_sample(system: &SystemInfo) -> MonitorSample {
         process_groups: None,
         process_disk_pending: false,
         process_network_pending: false,
+        process_count: 0,
         cpu_breakdown: None,
         health: Health {
             level: HealthLevel::Good,
@@ -793,6 +796,7 @@ impl Engine {
         self.latest.process_groups = None;
         self.latest.process_disk_pending = false;
         self.latest.process_network_pending = false;
+        self.latest.process_count = 0;
         self.latest.cpu_breakdown = None;
         self.identities.clear();
         self.process_at = None;
@@ -846,6 +850,21 @@ impl Engine {
         now: u64,
         at: i64,
     ) -> MonitorSample {
+        self.sample_read_with_io(frame, modules, read_modules, processes, true, true, now, at)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_read_with_io(
+        &mut self,
+        frame: Frame,
+        modules: &Modules,
+        read_modules: &Modules,
+        processes: bool,
+        include_process_disk: bool,
+        include_process_network: bool,
+        now: u64,
+        at: i64,
+    ) -> MonitorSample {
+        let procs_refreshed = frame.processes.is_some();
         if let Some(items) = &frame.processes {
             self.identities = items.iter().map(|p| (p.info.pid, p.clone())).collect();
         }
@@ -867,10 +886,38 @@ impl Engine {
         if !processes {
             self.latest.processes = None;
             self.latest.process_groups = None;
+            self.latest.process_count = 0;
             self.latest.process_disk_pending = false;
             self.latest.process_network_pending = false;
             self.latest.cpu_breakdown = None;
             self.identities.clear();
+        } else if !include_process_disk || !include_process_network {
+            for items in [&mut self.latest.processes, &mut self.latest.process_groups]
+                .into_iter()
+                .flatten()
+            {
+                for p in items.iter_mut() {
+                    if !include_process_disk {
+                        p.disk_read_bytes_per_sec = None;
+                        p.disk_write_bytes_per_sec = None;
+                    }
+                    if !include_process_network {
+                        p.net_down_bytes_per_sec = None;
+                        p.net_up_bytes_per_sec = None;
+                    }
+                }
+                *items = top_processes_io(
+                    std::mem::take(items),
+                    include_process_disk,
+                    include_process_network,
+                );
+            }
+            if !include_process_disk {
+                self.latest.process_disk_pending = false;
+            }
+            if !include_process_network {
+                self.latest.process_network_pending = false;
+            }
         }
         if !self.available.contains(&MonitorModule::Battery) {
             self.latest.battery = None;
@@ -892,7 +939,7 @@ impl Engine {
         if self.history.len() == 60 {
             self.history.pop_front();
         }
-        self.trend.add(&self.latest, &current);
+        self.trend.add(&self.latest, &current, procs_refreshed);
         self.history.push_back(self.latest.clone());
         self.latest.clone()
     }

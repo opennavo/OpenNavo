@@ -1,0 +1,139 @@
+/* Argus-inspired Semantic Metric Palette & Heat-Map Tokens (WCAG tuned for OpenNavo dark & light themes) */
+:root {
+  --on-m-cpu: #38bdf8;
+  --on-m-cpu-e: #818cf8;
+  --on-m-mem: #9d8df8;
+  --on-m-disk: #f5a623;
+  --on-m-net: #3fcf6c;
+  --on-m-gpu: #f46b8a;
+  --on-m-bat: #a3e635;
+  --on-m-temp: #ff7356;
+
+  --on-mon-heat-1: rgba(245, 166, 35, 0.1);
+  --on-mon-heat-2: rgba(245, 166, 35, 0.2);
+  --on-mon-heat-3: rgba(255, 115, 86, 0.28);
+  --on-mon-heat-4: rgba(255, 93, 81, 0.36);
+
+  --on-mon-group-app-bg: rgba(56, 189, 248, 0.08);
+  --on-mon-group-bg-bg: rgba(244, 107, 138, 0.08);
+  --on-mon-group-sys-bg: rgba(143, 143, 143, 0.07);
+
+  --on-mon-row-hover: rgba(255, 255, 255, 0.035);
+  --on-mon-row-selected: rgba(56, 189, 248, 0.13);
+}
+
+/* Light theme follows the system unless the page forces data-theme='dark'. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    --on-m-cpu: #0284c7;
+    --on-m-cpu-e: #6366f1;
+    --on-m-mem: #6d5ce7;
+    --on-m-disk: #c97a00;
+    --on-m-net: #16803c;
+    --on-m-gpu: #d93860;
+    --on-m-bat: #4d7c0f;
+    --on-m-temp: #d94e2a;
+
+    --on-mon-heat-1: rgba(245, 158, 11, 0.12);
+    --on-mon-heat-2: rgba(245, 158, 11, 0.22);
+    --on-mon-heat-3: rgba(238, 85, 51, 0.22);
+    --on-mon-heat-4: rgba(220, 38, 38, 0.26);
+
+    --on-mon-group-app-bg: rgba(2, 132, 199, 0.07);
+    --on-mon-group-bg-bg: rgba(217, 56, 96, 0.06);
+    --on-mon-group-sys-bg: rgba(113, 113, 122, 0.06);
+
+    --on-mon-row-hover: rgba(0, 0, 0, 0.028);
+    --on-mon-row-selected: rgba(2, 132, 199, 0.1);
+  }
+}
+
+/* data-theme on html or any element forces a theme for that subtree. */
+[data-theme='light'] {
+  --on-m-cpu: #0284c7;
+  --on-m-cpu-e: #6366f1;
+  --on-m-mem: #6d5ce7;
+  --on-m-disk: #c97a00;
+  --on-m-net: #16803c;
+  --on-m-gpu: #d93860;
+  --on-m-bat: #4d7c0f;
+  --on-m-temp: #d94e2a;
+
+  --on-mon-heat-1: rgba(245, 158, 11, 0.12);
+  --on-mon-heat-2: rgba(245, 158, 11, 0.22);
+  --on-mon-heat-3: rgba(238, 85, 51, 0.22);
+  --on-mon-heat-4: rgba(220, 38, 38, 0.26);
+
+  --on-mon-group-app-bg: rgba(2, 132, 199, 0.07);
+  --on-mon-group-bg-bg: rgba(217, 56, 96, 0.06);
+  --on-mon-group-sys-bg: rgba(113, 113, 122, 0.06);
+
+  --on-mon-row-hover: rgba(0, 0, 0, 0.028);
+  --on-mon-row-selected: rgba(2, 132, 199, 0.1);
+}
+
+[data-theme='dark'] {
+  --on-m-cpu: #38bdf8;
+  --on-m-cpu-e: #818cf8;
+  --on-m-mem: #9d8df8;
+  --on-m-disk: #f5a623;
+  --on-m-net: #3fcf6c;
+  --on-m-gpu: #f46b8a;
+  --on-m-bat: #a3e635;
+  --on-m-temp: #ff7356;
+
+  --on-mon-heat-1: rgba(245, 166, 35, 0.1);
+  --on-mon-heat-2: rgba(245, 166, 35, 0.2);
+  --on-mon-heat-3: rgba(255, 115, 86, 0.28);
+  --on-mon-heat-4: rgba(255, 93, 81, 0.36);
+
+  --on-mon-group-app-bg: rgba(56, 189, 248, 0.08);
+  --on-mon-group-bg-bg: rgba(244, 107, 138, 0.08);
+  --on-mon-group-sys-bg: rgba(143, 143, 143, 0.07);
+
+  --on-mon-row-hover: rgba(255, 255, 255, 0.035);
+  --on-mon-row-selected: rgba(56, 189, 248, 0.13);
+}
+
+.on-mon-group-app td {
+  background: var(--on-mon-group-app-bg);
+}
+.on-mon-group-bg td {
+  background: var(--on-mon-group-bg-bg);
+}
+.on-mon-group-sys td {
+  background: var(--on-mon-group-sys-bg);
+}
+
+.on-mon-proc-row td {
+  border-bottom: 1px solid rgba(128, 128, 128, 0.055);
+}
+.on-mon-proc-row:hover td:not(.on-mon-heat) {
+  background: var(--on-mon-row-hover);
+}
+.on-mon-proc-row.on-mon-selected td {
+  background: var(--on-mon-row-selected) !important;
+}
+.on-mon-proc-row.on-mon-selected td:first-child {
+  box-shadow: inset 2.5px 0 0 var(--on-m-cpu);
+}
+
+.on-mon-heat-1 {
+  background: var(--on-mon-heat-1) !important;
+  color: var(--on-text-primary) !important;
+}
+.on-mon-heat-2 {
+  background: var(--on-mon-heat-2) !important;
+  color: var(--on-text-primary) !important;
+  font-weight: 550;
+}
+.on-mon-heat-3 {
+  background: var(--on-mon-heat-3) !important;
+  color: var(--on-text-primary) !important;
+  font-weight: 600;
+}
+.on-mon-heat-4 {
+  background: var(--on-mon-heat-4) !important;
+  color: var(--on-text-primary) !important;
+  font-weight: 650;
+}

@@ -7,7 +7,7 @@ import MenuBarWidget from '@/components/monitor/MenuBarWidget.vue';
 import MenuBarCombinedWidget from '@/components/monitor/MenuBarCombinedWidget.vue';
 import FanControl from '@/components/monitor/FanControl.vue';
 import MonitorNotifier from '@/components/monitor/MonitorNotifier.vue';
-import MonitorDetailSheet from '@/components/monitor/MonitorDetailSheet.vue';
+import MonitorPerformanceTab from '@/components/monitor/MonitorPerformanceTab.vue';
 import MonitorSpark from '@/components/monitor/MonitorSpark.vue';
 import { useMonitorNames } from '@/components/monitor/meta';
 import { useHelperApproval } from '@/components/monitor/useHelperApproval';
@@ -359,14 +359,12 @@ describe('Monitor page', () => {
     const ctx = await context('/monitor', 'desktop');
     const wrapper = await page(ctx);
     const store = useMonitorStore();
-    // A desktop Mac has no battery: no card, and no menu bar item to offer.
+    // A desktop Mac has no battery: no battery module in overview strip or performance rail.
     expect(store.modules).toEqual(MODULES.filter(module => module !== 'battery'));
-    expect(wrapper.findAll('[data-testid="monitor-cards"] article')).toHaveLength(6);
-    // Fans have no card of their own: as in Stats, the sensors card shows them with the temperature.
+    expect(wrapper.findAll('[data-testid="monitor-overview-strip"] [data-module]')).toHaveLength(5);
     expect(wrapper.find('[data-module="fans"]').exists()).toBe(false);
-    expect(wrapper.findAll('[data-module="sensors"] [data-testid="monitor-fan"]')).toHaveLength(2);
     expect(store.views.page).not.toContain('fans');
-    expect(wrapper.find('[data-testid="monitor-health"]').text()).toContain('CPU、内存和磁盘都在正常范围');
+    expect(wrapper.find('[data-testid="monitor-health-pill"]').text()).toContain('CPU、内存和磁盘都在正常范围');
     expect(wrapper.text()).toContain('菜单栏 · 2 项');
 
     await click(document.querySelector<HTMLElement>('[aria-label="查看GPU详情"]')!);
@@ -374,6 +372,10 @@ describe('Monitor page', () => {
     await flushPromises();
     const detail = document.querySelector<HTMLElement>('[data-testid="monitor-detail"]');
     expect(detail).not.toBeNull();
+    // Performance rail lists the 6 desktop modules (no battery, no standalone fans).
+    expect(wrapper.findAll('[data-testid="monitor-performance"] [data-device]')).toHaveLength(6);
+    expect(wrapper.find('[data-testid="monitor-performance"] [data-device="battery"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="monitor-performance"] [data-device="fans"]').exists()).toBe(false);
     expect(store.views.detail).toEqual(['gpu']);
 
     // Every module is its own menu bar item; turning one on adds it without touching the others.
@@ -383,6 +385,10 @@ describe('Monitor page', () => {
     expect(settings.value?.monitorMenuBar.cpu.enabled).toBe(true);
     expect(toastTitles()).toContain('已把「GPU」放到菜单栏');
     expect(wrapper.text()).toContain('菜单栏 · 3 项');
+
+    // Switching to sensors in the rail exposes the Mac's two fans inline.
+    await click(wrapper.find('[data-testid="monitor-performance"] [data-device="sensors"]').element as HTMLElement);
+    await vi.waitFor(() => expect(wrapper.findAll('[data-testid="monitor-fan"]')).toHaveLength(2));
 
     await ctx.router.replace({ query: {} });
     await flushPromises();
@@ -397,15 +403,27 @@ describe('Monitor page', () => {
     expect(health.text()).toContain('CPU 已经连续 3 分钟超过 85%');
     expect(health.text()).toContain('查看进程');
 
-    const row = [...document.querySelectorAll<HTMLElement>('[data-testid="monitor-processes"] li')].find(item =>
-      item.textContent?.includes('Xcode')
+    // Show system processes so we can verify kernel_task cannot be quit.
+    await click(wrapper.find('[data-testid="monitor-hide-system"]').element as HTMLElement);
+    const tableRow = (name: string) =>
+      [...document.querySelectorAll<HTMLElement>('[data-testid="monitor-processes"] tbody tr[data-pid]')].find(item =>
+        item.textContent?.includes(name)
+      );
+    // Expand the system group if collapsed so kernel_task is visible.
+    const sysGroup = [...document.querySelectorAll<HTMLElement>('[data-testid="monitor-processes"] tbody tr')].find(
+      item => item.textContent?.includes('系统与内核进程')
     );
-    // System processes and background tools have no quit button.
-    const kernel = [...document.querySelectorAll<HTMLElement>('[data-testid="monitor-processes"] li')].find(item =>
-      item.textContent?.includes('kernel_task')
-    );
-    expect(kernel && find(kernel, 'button', '退出')).toBeUndefined();
-    await click(find(row!, 'button', '退出'));
+    if (sysGroup && !tableRow('kernel_task')) await click(sysGroup);
+    const kernel = tableRow('kernel_task');
+    expect(kernel).toBeDefined();
+    await click(kernel);
+    const inspector = () => document.querySelector<HTMLElement>('[data-testid="monitor-inspector"]')!;
+    expect(find(inspector(), 'button', '退出')).toBeUndefined();
+
+    const xcode = tableRow('Xcode');
+    expect(xcode).toBeDefined();
+    await click(xcode);
+    await click(find(inspector(), 'button', '退出'));
     const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
     expect(dialog?.textContent).toContain('退出 Xcode？');
     await click(find(dialog!, 'button', '退出'));
@@ -454,7 +472,9 @@ describe('Process list', () => {
     const list = document.querySelector<HTMLElement>('[data-testid="monitor-processes"]')!;
     // The mock Mac has 14 logical cores: one core is 7% of it.
     expect(list.textContent).toContain('占整机比例 · 1 核 ≈ 7%');
-    const xcode = rowOf(list, 'Xcode')!;
+    const xcode = [...list.querySelectorAll<HTMLElement>('tbody tr[data-pid]')].find(item =>
+      item.textContent?.includes('Xcode')
+    )!;
     expect(xcode.textContent).toMatch(/\d+%\s*≈\d+(\.\d)?\s*核/);
     expect(xcode.querySelector('span[title]')?.getAttribute('title')).toContain('活动监视器口径');
   });
@@ -582,21 +602,37 @@ describe('Process list', () => {
   it('Merges an app’s helpers on request, in every list, and remembers the choice', async () => {
     const ctx = await context('/monitor', 'cpu-busy');
     await page(ctx);
-    const list = () => document.querySelector<HTMLElement>('[data-testid="monitor-processes"]')!;
-    expect(rowOf(list(), 'Google Chrome Helper (Renderer)')).toBeDefined();
-    await click(find(list(), '[role="radio"]', '应用'));
-    await vi.waitFor(() => expect(rowOf(list(), 'Google Chrome Helper (Renderer)')).toBeUndefined());
-    const chrome = rowOf(list(), 'Google Chrome')!;
+    const tableRow = (name: string) =>
+      [...document.querySelectorAll<HTMLElement>('[data-testid="monitor-processes"] tbody tr[data-pid]')].find(item =>
+        item.textContent?.includes(name)
+      );
+    const viewPicker = () => document.querySelector<HTMLElement>('[data-testid="monitor-process-view"]')!;
+    // Default App Grouped mode merges Chrome helpers under Google Chrome (×3).
+    expect(tableRow('Google Chrome')?.textContent).toContain('×3');
+    expect(tableRow('Google Chrome Helper (Renderer)')).toBeUndefined();
+
+    // Switching to Flat List shows individual helpers and remembers 'process' in localStorage.
+    await click(find(viewPicker(), '[role="radio"]', '列表'));
+    await vi.waitFor(() => expect(tableRow('Google Chrome Helper (Renderer)')).toBeDefined());
+    expect(localStorage.getItem(VIEW_KEY)).toBe('process');
+
+    // Switching back to App Grouped merges Chrome again and remembers 'app'.
+    await click(find(viewPicker(), '[role="radio"]', '按应用'));
+    await vi.waitFor(() => expect(tableRow('Google Chrome Helper (Renderer)')).toBeUndefined());
+    const chrome = tableRow('Google Chrome')!;
     expect(chrome.textContent).toContain('×3');
-    // The main process leads the merged entry, so the app can still be quit.
-    expect(find(chrome, 'button', '退出')).toBeDefined();
+    await click(chrome);
+    // The main process leads the merged entry, so the app can still be quit from the Inspector.
+    expect(
+      find(document.querySelector<HTMLElement>('[data-testid="monitor-inspector"]')!, 'button', '退出')
+    ).toBeDefined();
     expect(localStorage.getItem(VIEW_KEY)).toBe('app');
 
     // Another window of the app changes the choice back: this one follows.
     localStorage.setItem(VIEW_KEY, 'process');
     window.dispatchEvent(new StorageEvent('storage', { key: VIEW_KEY }));
-    await vi.waitFor(() => expect(rowOf(list(), 'Google Chrome Helper (Renderer)')).toBeDefined());
-    expect(rowOf(list(), 'Google Chrome')?.textContent).not.toContain('×3');
+    await vi.waitFor(() => expect(tableRow('Google Chrome Helper (Renderer)')).toBeDefined());
+    expect(tableRow('Google Chrome')?.textContent).not.toContain('×3');
   });
 
   it('Shows the top network processes in the menu bar popover', async () => {
@@ -1456,7 +1492,8 @@ describe('Menu bar', () => {
     permissions.apply({ ...permissions.status!, appManagementSwitch: 'granted' });
     await flushPromises();
 
-    expect(wrapper.findComponent(MonitorDetailSheet).props('module')).toBe('sensors');
+    expect(wrapper.findComponent(MonitorPerformanceTab).props('device')).toBe('sensors');
+    expect(document.querySelector('[data-testid="monitor-detail"]')).not.toBeNull();
   });
 
   it('Does not reopen the permission prompt for a detail that is not a monitor module', async () => {
@@ -1725,8 +1762,8 @@ describe('M3 additions', () => {
       status: 'ok',
       data: { system: store.system!, available: store.available, history: [idle] }
     });
-    mount(MonitorDetailSheet, {
-      props: { module: 'network' },
+    mount(MonitorPerformanceTab, {
+      props: { device: 'network', range: 'minute' },
       global: { plugins: [ctx.pinia, ctx.router, i18n] },
       attachTo: document.body
     });
@@ -1755,5 +1792,169 @@ describe('M3 additions', () => {
     await vi.waitFor(() => expect(wrapper.find('[aria-labelledby="monitor-setting-alerts"]').exists()).toBe(true));
     await wrapper.find('[aria-labelledby="monitor-setting-alerts"]').trigger('click');
     await vi.waitFor(() => expect(useSettingsStore().value?.monitorAlerts).toBe(true));
+  });
+});
+
+describe('Argus monitor workspace', () => {
+  it('Supports process tree, search, Inspector actions, and per-core grid in Performance', async () => {
+    const ctx = await context('/monitor', 'cpu-busy');
+    const wrapper = await page(ctx);
+
+    // Process Tree view renders hierarchy rows.
+    const viewPicker = wrapper.find('[data-testid="monitor-process-view"]').element as HTMLElement;
+    await click(find(viewPicker, '[role="radio"]', '进程树'));
+    expect(wrapper.findAll('[data-testid="monitor-processes"] tbody tr[data-pid]').length).toBeGreaterThan(0);
+
+    // Search filters processes by name or PID.
+    const search = wrapper.find('[data-testid="monitor-search"]');
+    await search.setValue('Xcode');
+    await flushPromises();
+    const matchedRows = wrapper.findAll('[data-testid="monitor-processes"] tbody tr[data-pid]');
+    expect(matchedRows.length).toBe(1);
+    expect(matchedRows[0]!.text()).toContain('Xcode');
+
+    // Selecting Xcode shows its Inspector with Reveal in Finder.
+    await matchedRows[0]!.trigger('click');
+    await flushPromises();
+    const reveal = vi.spyOn(commands, 'monitorRevealProcess');
+    const inspector = wrapper.find('[data-testid="monitor-inspector"]').element as HTMLElement;
+    expect(inspector.textContent).toContain('Xcode');
+    await click(find(inspector, 'button', '在访达中显示'));
+    expect(reveal).toHaveBeenCalled();
+
+    // Switch to Performance tab and toggle Per-Core grid.
+    await click(find(wrapper.element, '[role="tab"]', '性能'));
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-performance"]').exists()).toBe(true));
+    const perCoreRadio = [...(wrapper.element as HTMLElement).querySelectorAll<HTMLElement>('[role="radio"]')].find(
+      node => node.textContent?.includes('每核心')
+    );
+    await click(perCoreRadio);
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-core-grid"]').exists()).toBe(true));
+    expect(wrapper.findAll('[data-testid="monitor-core-grid"] > div')).toHaveLength(14);
+  });
+
+  it('History Time-Travel loads trend buckets and renders busiest processes snapshot', async () => {
+    const ctx = await context('/monitor');
+    const wrapper = await page(ctx);
+    const trend = vi.spyOn(commands, 'monitorTrend');
+
+    await click(find(wrapper.element, '[role="tab"]', '历史回溯'));
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-history"]').exists()).toBe(true));
+    expect(trend).toHaveBeenCalled();
+
+    // Snapshot table renders the topProcesses attached to the selected 5-second bucket.
+    const historyEl = wrapper.find('[data-testid="monitor-history"]').element as HTMLElement;
+    expect(historyEl.textContent).toContain('此刻最忙进程');
+    expect(historyEl.querySelectorAll('tbody tr').length).toBeGreaterThan(0);
+
+    // Switching range works cleanly.
+    const range15m = [...historyEl.querySelectorAll<HTMLElement>('button')].find(
+      node => node.textContent?.trim() === '15 分钟'
+    );
+    await click(range15m);
+    expect(wrapper.find('[data-testid="monitor-history"]').exists()).toBe(true);
+  });
+
+  it('Connections & Ports filters by state/protocol/port and double-click jumps to process', async () => {
+    const ctx = await context('/monitor');
+    const wrapper = await page(ctx);
+    const listConn = vi.spyOn(commands, 'monitorConnections');
+
+    const connTab = [...(wrapper.element as HTMLElement).querySelectorAll<HTMLElement>('[role="tab"]')].find(node =>
+      node.textContent?.includes('连接与端口')
+    );
+    await click(connTab);
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-connections"]').exists()).toBe(true));
+    expect(listConn).toHaveBeenCalled();
+
+    // Filter by LISTEN and port 5173.
+    const connEl = wrapper.find('[data-testid="monitor-connections"]').element as HTMLElement;
+    await click(find(connEl, '[role="radio"]', '监听 (LISTEN)'));
+    const search = wrapper.find('[data-testid="monitor-search"]');
+    await search.setValue('5173');
+    await flushPromises();
+    const rows = wrapper.findAll('[data-testid="monitor-connections"] tbody tr');
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.text()).toContain('5173');
+
+    // Double-clicking a connection row jumps back to Processes tab with that PID selected.
+    await rows[0]!.trigger('dblclick');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="monitor-processes"]').exists()).toBe(true);
+  });
+
+  it('Status bar changes refresh cadence and truly freezes/resumes live samples', async () => {
+    const ctx = await context('/monitor');
+    const wrapper = await page(ctx);
+    const store = useMonitorStore();
+
+    const select = wrapper.find('[data-testid="monitor-cadence-select"]');
+    await select.setValue('5000');
+    await vi.waitFor(() => expect(useSettingsStore().value?.monitorIntervalMs).toBe(5000));
+
+    const pauseBtn = wrapper.find('[data-testid="monitor-pause-btn"]');
+    await pauseBtn.trigger('click');
+    await flushPromises();
+    expect(pauseBtn.attributes('aria-label')).toBe('恢复实时刷新');
+    const frozenAt = store.sample!.at;
+    const future: MonitorSample = {
+      ...JSON.parse(JSON.stringify(store.sample)),
+      at: frozenAt + 10_000
+    };
+    store.applySample({ ...future, available: null });
+    // While paused, incoming samples are buffered without mutating the displayed snapshot.
+    expect(store.sample!.at).toBe(frozenAt);
+
+    // Resuming flushes buffered samples seamlessly.
+    await pauseBtn.trigger('click');
+    await flushPromises();
+    expect(store.sample!.at).toBe(frozenAt + 10_000);
+  });
+
+  it('Preserves tree view without clobbering shared processView and deduplicates concurrent connection scans', async () => {
+    localStorage.setItem(VIEW_KEY, 'app');
+    const ctx = await context('/monitor', 'cpu-busy');
+    const wrapper = await page(ctx);
+    const store = useMonitorStore();
+
+    // Switching to Tree mode leaves shared two-state VIEW_KEY intact for TrayMonitorPage.
+    const viewPicker = wrapper.find('[data-testid="monitor-process-view"]').element as HTMLElement;
+    await click(find(viewPicker, '[role="radio"]', '进程树'));
+    expect(localStorage.getItem(VIEW_KEY)).toBe('app');
+    expect(localStorage.getItem('opennavo.monitor.processTree')).toBe('1');
+
+    // Concurrent loadConnections() calls share a single in-flight IPC request.
+    const spy = vi.spyOn(commands, 'monitorConnections');
+    spy.mockClear();
+    const p1 = store.loadConnections();
+    const p2 = store.loadConnections();
+    await Promise.all([p1, p2]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('TrayMonitorPage v2 switches between Detail and 2×2 Overview grid', async () => {
+    const ctx = await context('/tray-monitor?module=cpu');
+    const wrapper = mountWith(TrayMonitorPage, ctx);
+    await vi.waitFor(() => expect(useMonitorStore().sample).not.toBeNull());
+    await flushPromises();
+
+    // Default Detail mode shows single-module body.
+    expect(wrapper.find('[data-testid="monitor-popover-overview"]').exists()).toBe(false);
+
+    // Switch to 2×2 Overview mode.
+    await click(find(wrapper.element, '[role="radio"]', '2×2 全景'));
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-popover-overview"]').exists()).toBe(true));
+    expect(wrapper.findAll('[data-testid="monitor-popover-overview"] button').length).toBeGreaterThanOrEqual(3);
+
+    // Clicking a card in 2×2 Overview jumps to that module's detail in the main window.
+    const openMain = vi.spyOn(commands, 'monitorOpenInMain');
+    const memCard = wrapper.find('[data-testid="monitor-popover-overview"] [data-module="memory"]');
+    await memCard.trigger('click');
+    await flushPromises();
+    expect(openMain).toHaveBeenCalledWith('detail', 'memory');
+
+    // Switching back to Detail mode restores the single-module view.
+    await click(find(wrapper.element, '[role="radio"]', '详情'));
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-popover-overview"]').exists()).toBe(false));
   });
 });

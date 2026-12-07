@@ -27,6 +27,7 @@
     "name": "OpenNavo"
   },
   "nav": {
+    "developerMap": "開発者マップ",
     "browse": "見つける",
     "lists": "リスト",
     "tools": "ツール",
@@ -47,8 +48,7 @@
     "securityBadge": "確認が必要な項目が{count}件あります",
     "webapps": "ウェブアプリ",
     "firewall": "ファイアウォール",
-    "firewallBadge": "{count} 件の接続が確認を待っています",
-    "developerMap": "開発者マップ"
+    "firewallBadge": "{count} 件の接続が確認を待っています"
   },
   "env": {
     "label": "Homebrew",
@@ -112,6 +112,8 @@
     "description": "ローカルカタログを表示しています。スクリーンショット、バージョン履歴、コレクションはオンラインで確認できます。"
   },
   "discover": {
+    "developerPicks": "開発者ピック",
+    "developerPicksHint": "開発者が公開した申請",
     "featured": "今週のおすすめ",
     "viewDetails": "詳細を見る",
     "allCategories": "すべて",
@@ -122,9 +124,7 @@
     "recentlyUpdatedHint": "最近新バージョンが公開されたApp",
     "collections": "コレクション",
     "installCollection": "コレクションを一括インストール",
-    "collectionCount": "{title}（{count}個）",
-    "developerPicks": "開発者ピック",
-    "developerPicksHint": "開発者が公開した申請"
+    "collectionCount": "{title}（{count}個）"
   },
   "categories": {
     "title": "カテゴリ",
@@ -610,9 +610,17 @@
       "homebrew": "Homebrew",
       "app_store": "App Store",
       "other": "その他",
+      "electron": "Electron",
       "direct": "手動インストール",
-      "pkg": "PKGインストーラ",
-      "electron": "Electron"
+      "pkg": "PKGインストーラ"
+    },
+    "runtime": {
+      "electron": "Electron",
+      "confidence": {
+        "confirmed": "Electron を確認",
+        "high": "高い確度",
+        "possible": "Electron の可能性"
+      }
     },
     "sourceFilter": "入手元で絞り込む",
     "unused": "長期間未使用",
@@ -639,14 +647,6 @@
       "show": "これらのAppだけ表示",
       "all": "すべてのAppを表示",
       "none": "どのAppも過去{days}日以内に開かれています。"
-    },
-    "runtime": {
-      "electron": "Electron",
-      "confidence": {
-        "confirmed": "Electron を確認",
-        "high": "高い確度",
-        "possible": "Electron の可能性"
-      }
     }
   },
   "updates": {
@@ -1606,10 +1606,18 @@
       "vendor": "開発元",
       "arch": "アーキテクチャ",
       "source": "入手元",
+      "runtime": "ランタイム",
       "updater": "更新方法",
       "installedAt": "インストール日",
-      "lastUsed": "最終使用",
-      "runtime": "ランタイム"
+      "lastUsed": "最終使用"
+    },
+    "runtime": {
+      "title": "ランタイム検出",
+      "confidence": {
+        "confirmed": "Electron フレームワークを確認しました",
+        "high": "Electron Helper と ASAR ペイロードを確認しました",
+        "possible": "ASAR ペイロードがあり、Electron の可能性があります"
+      }
     },
     "updaterNone": "OpenNavo ではまだ更新できません",
     "arch": {
@@ -1623,15 +1631,7 @@
       "managed": "管理者が管理しているAppのため、ここではアンインストールできません。"
     },
     "uninstall": "アンインストール…",
-    "unknown": "不明",
-    "runtime": {
-      "title": "ランタイム検出",
-      "confidence": {
-        "confirmed": "Electron フレームワークを確認しました",
-        "high": "Electron Helper と ASAR ペイロードを確認しました",
-        "possible": "ASAR ペイロードがあり、Electron の可能性があります"
-      }
-    }
+    "unknown": "不明"
   },
   "uninstall": {
     "title": "{name}をアンインストールしますか？",
@@ -1843,17 +1843,17 @@
       "dev_caches": "開発ツールのキャッシュ",
       "ai_caches": "AIツールのキャッシュ",
       "ai_history": "AI履歴",
+      "local_models": "ローカルモデル",
       "homebrew": "Homebrewのダウンロードキャッシュと旧バージョン",
       "temp": "一時ファイル",
       "leftovers": "削除済みAppの残りファイル",
       "installers": "古いインストーラ",
       "project_artifacts": "プロジェクトのビルド成果物",
+      "project_checkouts": "Git worktree と重複クローン",
       "trash": "ゴミ箱",
       "device_backups": "デバイスのバックアップとXcodeアーカイブ",
       "large_files": "大きいファイルと古いダウンロード",
-      "docker": "Dockerの再利用可能な領域",
-      "project_checkouts": "Git worktree と重複クローン",
-      "local_models": "ローカルモデル"
+      "docker": "Dockerの再利用可能な領域"
     },
     "categoryHints": {
       "app_caches": "Appが自分で作るキャッシュ。削除しても自動で作り直されます",
@@ -1862,17 +1862,17 @@
       "dev_caches": "次のビルドやインストールのときに再生成・再ダウンロードされます",
       "ai_caches": "AIコーディングツールのキャッシュ、ログ、破棄されたダウンロード。セッション、メモリ、認証情報は残ります",
       "ai_history": "全体は読み取り専用。30 日より前の記録は 1 件ずつゴミ箱へ移動できます",
+      "local_models": "Ollama、LM Studio、Hugging Face、Jan、GPT4All のローカルモデル。モデルファイルだけを表示し、チャット・データセット・ローカル文書の索引は残ります",
       "homebrew": "brew cleanupと同じ：旧バージョンとダウンロードキャッシュ",
       "temp": "3日間変更がなく、開かれていない一時ファイル",
       "leftovers": "Appはこのマシンにもうありませんが、これらのファイルが残っています",
       "installers": "ダウンロードとデスクトップにあるdmg、pkg。対応するAppがインストール済みのものは選択済みです",
       "project_artifacts": "30日間変更のないプロジェクトのnode_modules、target、buildなど。依存関係を再インストールするか、再ビルドすれば戻ります",
+      "project_checkouts": "今は読み取り専用：リンクされた worktree と、同じリモートを共有するクリーンなクローンを表示します。削除を提供する前に容量を確認できます",
       "trash": "選択するとゴミ箱を空にします。元に戻せません",
       "device_backups": "ゴミ箱を空にすると、バックアップからデバイスを復元できず、アーカイブでクラッシュログをシンボリケートできなくなります",
       "large_files": "1 GBを超え、90日間開いていないファイル",
-      "docker": "Docker自身のクリーンアップコマンドで削除します。選択はしません。ボリュームは表示のみで削除しません",
-      "project_checkouts": "今は読み取り専用：リンクされた worktree と、同じリモートを共有するクリーンなクローンを表示します。削除を提供する前に容量を確認できます",
-      "local_models": "Ollama、LM Studio、Hugging Face、Jan、GPT4All のローカルモデル。モデルファイルだけを表示し、チャット・データセット・ローカル文書の索引は残ります"
+      "docker": "Docker自身のクリーンアップコマンドで削除します。選択はしません。ボリュームは表示のみで削除しません"
     },
     "scan": {
       "starting": "スキャンの準備中",
@@ -1913,11 +1913,11 @@
       "busy": "ツールが実行中です",
       "recent": "最近変更されました",
       "git_tracked": "Gitで管理されているファイルを含みます",
+      "too_many": "{count} 件は非表示です",
       "protected": "保護されています",
       "permission": "権限がありません",
       "tool_stopped": "実行されていません。開いてから再スキャンすると再利用可能な領域が表示されます",
-      "volumes": "ボリュームにはデータベースなどのデータが入っている可能性があるため、表示のみで削除しません",
-      "too_many": "{count} 件は非表示です"
+      "volumes": "ボリュームにはデータベースなどのデータが入っている可能性があるため、表示のみで削除しません"
     },
     "reasons": {
       "build_leaf": "増分ビルド",
@@ -1926,6 +1926,16 @@
       "build_artifact_costHint": "次回のビルドですべてを再コンパイルするため、時間がかかる場合があります。",
       "ai_history": "読み取り専用",
       "ai_historyHint": "全体は読み取り専用です。古い記録は別に表示され、1 件ずつゴミ箱へ移動できます。",
+      "ai_history_file": "古いセッションファイル",
+      "ai_history_fileHint": "この記録をゴミ箱に移動します。ゴミ箱を空にすると復元できません。30 日より前のファイルだけを表示します。",
+      "local_model": "ローカルモデル",
+      "local_modelHint": "選択したモデルデータをゴミ箱へ移動します。必要になるとツールが重みを再ダウンロードします。チャットとローカル文書の索引は残ります。",
+      "worktree": "リンクされた worktree",
+      "worktreeHint": "worktree を削除すると作業フォルダーが消えますが、ブランチとメインリポジトリは残ります。未コミットの変更があると Git が拒否します。",
+      "duplicate_checkout": "重複クローン",
+      "duplicate_checkoutHint": "未プッシュのコミットがなくクリーンなクローンです。削除するとゴミ箱に移動します。",
+      "orphan_worktree": "孤立した worktree",
+      "orphanWorktreeHint": "壊れた worktree: Git メタデータがないため、使用容量だけを表示します。",
       "orphan_service": "バックグラウンド項目",
       "installer_installed": "インストール済み",
       "device_support_latest": "最新バージョン",
@@ -1937,17 +1947,7 @@
       "docker_build_cache": "ビルドキャッシュ",
       "docker_build_cacheHint": "次回のイメージのビルドに時間がかかりますが、結果は変わりません。",
       "docker_containers": "停止中のコンテナ",
-      "docker_containersHint": "コンテナ内で書き込まれた変更も削除されます。ボリュームはそのまま残ります。",
-      "worktree": "リンクされた worktree",
-      "worktreeHint": "worktree を削除すると作業フォルダーが消えますが、ブランチとメインリポジトリは残ります。未コミットの変更があると Git が拒否します。",
-      "duplicate_checkout": "重複クローン",
-      "duplicate_checkoutHint": "未プッシュのコミットがなくクリーンなクローンです。削除するとゴミ箱に移動します。",
-      "orphan_worktree": "孤立した worktree",
-      "orphanWorktreeHint": "壊れた worktree: Git メタデータがないため、使用容量だけを表示します。",
-      "ai_history_file": "古いセッションファイル",
-      "ai_history_fileHint": "この記録をゴミ箱に移動します。ゴミ箱を空にすると復元できません。30 日より前のファイルだけを表示します。",
-      "local_model": "ローカルモデル",
-      "local_modelHint": "選択したモデルデータをゴミ箱へ移動します。必要になるとツールが重みを再ダウンロードします。チャットとローカル文書の索引は残ります。"
+      "docker_containersHint": "コンテナ内で書き込まれた変更も削除されます。ボリュームはそのまま残ります。"
     },
     "item": {
       "command": "コマンド",
@@ -2081,6 +2081,151 @@
     "subtitleLoading": "このMacの情報を読み取り中",
     "menuBarButton": "メニューバー · {count}項目",
     "waiting": "読み取り中…",
+    "searchPlaceholder": "プロセス名・PID・Bundle ID・ポートで検索…",
+    "clearSearch": "検索をクリア",
+    "tabs": {
+      "processes": "プロセス",
+      "performance": "パフォーマンス",
+      "history": "履歴",
+      "connections": "接続とポート"
+    },
+    "table": {
+      "processCountHeader": "{count} プロセス",
+      "colName": "名前",
+      "colPid": "PID",
+      "colDiskRead": "ディスク読込",
+      "colDiskWrite": "ディスク書込",
+      "groupApps": "アプリ",
+      "groupBg": "バックグラウンド",
+      "groupSys": "システム・カーネル",
+      "viewApp": "アプリ別",
+      "viewTree": "ツリー",
+      "viewFlat": "リスト",
+      "hideSystem": "システムプロセスを非表示",
+      "showSystem": "システムプロセスを表示",
+      "toggleChildren": "子プロセスを展開・折りたたみ",
+      "cpuTooltip": "マシン全体の {share} · ≈{cores} コア · アクティビティモニタ基準 {activity}",
+      "scaleHint": "数値にカーソルを合わせて詳細表示、右クリックで操作",
+      "hoverFrozen": "ホバー中は並び順を固定（数値はリアルタイム更新）",
+      "noMatches": "「{query}」に一致するプロセスはありません",
+      "copiedPid": "PID {pid} をコピーしました"
+    },
+    "contextMenu": {
+      "inspect": "プロセス詳細を表示",
+      "viewConnections": "接続とポートを表示",
+      "copyPid": "PID をコピー ({pid})"
+    },
+    "inspector": {
+      "toggle": "インスペクタを開閉",
+      "machineTitle": "マシン構成と状態",
+      "copySpecs": "ハードウェア概要をコピー",
+      "specsCopied": "ハードウェア概要をコピーしました",
+      "tipsTitle": "操作ヒント",
+      "tipsBody": "行をクリックすると詳細と推移グラフを表示します。上部の概要カードや下のハードウェア項目から「パフォーマンス」へ移動できます。",
+      "processor": "プロセッサ",
+      "thermalAndFans": "温度とファン",
+      "backToMachine": "マシン概要に戻る",
+      "kindApp": "macOS アプリ",
+      "memberCount": "{count} プロセス",
+      "cpuTrend": "CPU 推移（直近 40 秒）",
+      "memTrend": "物理メモリ（phys_footprint）",
+      "activityScale": "アクティビティモニタ基準",
+      "diskIo": "ディスク読込 / 書込",
+      "connections": "アクティブなポート / 接続",
+      "connectionCountLink": "{count} 件の接続 →",
+      "bundleId": "Bundle ID",
+      "startedAt": "起動時刻",
+      "executablePath": "実行ファイルパス",
+      "revealInFinder": "Finder で表示",
+      "cannotQuitSelf": "自身は終了不可",
+      "guiAppsOnly": "GUI アプリのみ"
+    },
+    "perf": {
+      "cpuViewMode": "CPU 表示モード",
+      "cpuOverview": "概要",
+      "cpuCoresPe": "コア別 ({p}P + {e}E)",
+      "cpuPerCore": "コア別",
+      "pCoreLegend": "高性能コア {count}",
+      "eCoreLegend": "高効率コア {count}",
+      "utilization": "使用率 %",
+      "totalUsage": "合計使用率",
+      "systemKernel": "システム / カーネル時間",
+      "userSystem": "ユーザー / システム",
+      "hottestTemp": "最高温度ゾーン",
+      "gpuUsage": "GPU 使用率",
+      "memoryUsage": "メモリ使用率",
+      "memoryBreakdown": "macOS メモリ内訳",
+      "throughput": "リアルタイムスループット",
+      "batteryCurve": "バッテリー残量推移",
+      "thermalCurve": "最高センサー温度とファン負荷",
+      "fanLoadPct": "ファン負荷 %",
+      "fanManualActive": "手動ファン制御中",
+      "secondsAgo": "{count} 秒前",
+      "viewConnections": "{count} 件の接続とポートを表示 →"
+    },
+    "history": {
+      "recordingBadge": "リアルタイム記録中",
+      "modeLabel": "履歴モード",
+      "modeMoment": "単一時点",
+      "modeRange": "区間集計",
+      "rightAxisPrefix": "右軸オーバーレイ",
+      "overlayTemp": "CPU 温度 {value}",
+      "overlayFan": "ファン {value}",
+      "overlayOff": "オフ",
+      "jumpPeak": "ピークへ移動",
+      "liveNow": "現在（ライブ）",
+      "clickToPin": "クリックして時点を固定",
+      "range5m": "5 分",
+      "range15m": "15 分",
+      "range1h": "1 時間",
+      "minimapHint": "ミニマップをクリックして時点へ移動",
+      "liveTag": "ライブ",
+      "rewindTag": "履歴再生",
+      "momentTopProcs": "この時点の高負荷プロセス",
+      "rangeTopProcs": "選択区間の高負荷プロセス",
+      "localHint": "グラフの任意の場所をクリックすると、その時点のプロセススナップショットを表示します（メモリ内のみ）",
+      "noProcessSnapshot": "この時点のプロセススナップショットはありません"
+    },
+    "connections": {
+      "firewallRules": "ファイアウォールルール",
+      "filterState": "状態で絞り込み",
+      "filterProto": "プロトコルで絞り込み",
+      "stateAll": "すべて",
+      "stateListen": "リッスン (LISTEN)",
+      "stateEstablished": "接続済み",
+      "protoAll": "全プロトコル",
+      "portSearchHint": "ポート番号で検索できます（例: 5173, 8080, 5432）",
+      "colProcess": "プロセス",
+      "colProto": "プロトコル",
+      "colLocalAddr": "ローカルアドレス",
+      "colLocalPort": "ローカルポート",
+      "colRemoteAddr": "リモートアドレス",
+      "colRemotePort": "リモートポート",
+      "colState": "状態",
+      "udpEndpoint": "UDP エンドポイント",
+      "states": {
+        "listen": "リッスン中",
+        "established": "接続済み",
+        "time_wait": "終了待機",
+        "close_wait": "切断待機",
+        "other": "その他"
+      },
+      "summary": "リッスン {listen} · 接続済み {established} · UDP {udp}",
+      "doubleClickHint": "行をダブルクリックするとプロセス詳細へ移動します",
+      "empty": "一致する接続やポートがありません"
+    },
+    "statusBar": {
+      "processes": "プロセス {count}",
+      "cpuAttribution": "CPU 内訳",
+      "cpuAttributionSummary": "表示中 {listed} · カーネル/他 {other}",
+      "breakdownListed": "一覧に表示中のアプリとプロセス",
+      "hottest": "最高 {temp}",
+      "fan": "ファン {rpm} ({mode})",
+      "localOnly": "ローカルメモリ計測・送信なし",
+      "refreshEvery": "{count} 秒ごとに更新",
+      "pause": "リアルタイム更新を一時停止",
+      "resume": "リアルタイム更新を再開"
+    },
     "modules": {
       "cpu": "CPU",
       "gpu": "GPU",
@@ -2347,7 +2492,11 @@
     },
     "popover": {
       "open": "OpenNavoで表示",
-      "settings": "メニューバー設定"
+      "settings": "メニューバー設定",
+      "modeLabel": "表示モード",
+      "modeDetail": "詳細",
+      "modeOverview": "2×2 概要",
+      "topBusy": "上位プロセス"
     },
     "rail": {
       "menuBar": "メニューバー",
@@ -3323,6 +3472,7 @@
     "remote": "リモート / 分散チーム",
     "contact": "連絡先メール",
     "contactHint": "審査中の確認にのみ使用します。",
+    "contactPlaceholder": "you{'@'}example.com",
     "submit": "審査に提出",
     "submitting": "送信中…",
     "successTitle": "審査に提出しました",
@@ -3386,7 +3536,6 @@
     "kindClaim": "申請",
     "kindLocation": "所在地",
     "claimHint": "アプリを選び、更新する内容を指定してください。変更はすべて編集者の審査後に反映されます。",
-    "proofPlaceholder": "ドメイン、リポジトリ、メモ（任意）",
-    "contactPlaceholder": "you{'@'}example.com"
+    "proofPlaceholder": "ドメイン、リポジトリ、メモ（任意）"
   }
 }

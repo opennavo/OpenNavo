@@ -36,6 +36,20 @@ pub fn monitor_unsubscribe(window: WebviewWindow, view: MonitorView) -> Result<(
 pub fn monitor_trend(app: tauri::AppHandle) -> Result<Vec<MonitorTrendPoint>, AppError> {
     sampler(&app)?.trend()
 }
+/// Own-user active TCP/UDP sockets and listening ports (libproc, no sudo).
+#[tauri::command]
+#[specta::specta]
+pub async fn monitor_connections() -> Result<Vec<NetworkConnection>, AppError> {
+    crate::blocking(|| Ok(monitor::connections::list())).await
+}
+/// Reveal an own-user running process's app bundle or executable in Finder.
+#[tauri::command]
+#[specta::specta]
+pub async fn monitor_reveal_process(app: tauri::AppHandle, pid: u32) -> Result<(), AppError> {
+    let target = sampler(&app)?.reveal_target(pid)?;
+    let path = crate::blocking(move || monitor::procs::reveal_path(&target)).await?;
+    crate::system::open(&["-R".into(), path]).await
+}
 #[tauri::command]
 #[specta::specta]
 pub async fn monitor_quit_app(app: tauri::AppHandle, pid: u32) -> Result<(), AppError> {

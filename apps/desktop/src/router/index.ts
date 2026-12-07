@@ -30,7 +30,6 @@ const DiscoverRail = () => import('@/components/rails/DiscoverRail.vue');
 const LibraryRail = () => import('@/components/rails/LibraryRail.vue');
 const UpdatesRail = () => import('@/components/rails/UpdatesRail.vue');
 const CleanupRail = () => import('@/components/rails/CleanupRail.vue');
-const MonitorRail = () => import('@/components/rails/MonitorRail.vue');
 const SecurityRail = () => import('@/components/rails/SecurityRail.vue');
 const FirewallRail = () => import('@/components/rails/FirewallRail.vue');
 
@@ -191,10 +190,7 @@ export const routes: RouteRecordRaw[] = [
   {
     path: '/monitor',
     name: 'monitor',
-    components: {
-      default: () => import('@/pages/MonitorPage.vue'),
-      rail: MonitorRail
-    },
+    component: () => import('@/pages/MonitorPage.vue'),
     meta: { nav: 'monitor' }
   },
   {

@@ -13,7 +13,9 @@ import type {
   MonitorSampleEvent,
   MonitorTrendPoint,
   MonitorView,
-  SystemInfo
+  NetworkConnection,
+  SystemInfo,
+  TrendProcessSummary
 } from '@/ipc/bindings';
 import { IpcError, commands, unwrap } from '@/ipc/client';
 import type { AppSettings } from '@/ipc/client';
@@ -55,6 +57,29 @@ function mergeTrend(...groups: MonitorTrendPoint[][]) {
 
 const mean = (values: readonly number[]) =>
   values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+const topProcessesFromSample = (sample: MonitorSample): TrendProcessSummary[] => {
+  const source = sample.processGroups?.length ? sample.processGroups : (sample.processes ?? []);
+  return [...source]
+    .sort((a, b) => b.cpu - a.cpu || b.memoryBytes - a.memoryBytes || a.pid - b.pid)
+    .slice(0, 10)
+    .map(p => ({
+      pid: p.pid,
+      name: p.name,
+      bundleId: p.bundleId,
+      kind: p.kind,
+      count: p.count,
+      cpu: p.cpu,
+      memoryBytes: p.memoryBytes,
+      diskBytesPerSec:
+        p.diskReadBytesPerSec == null && p.diskWriteBytesPerSec == null
+          ? null
+          : (p.diskReadBytesPerSec ?? 0) + (p.diskWriteBytesPerSec ?? 0),
+      netBytesPerSec:
+        p.netDownBytesPerSec == null && p.netUpBytesPerSec == null
+          ? null
+          : (p.netDownBytesPerSec ?? 0) + (p.netUpBytesPerSec ?? 0)
+    }));
+};
 /** A trend point from a live sample, so an open hour chart keeps moving between loads. */
 const trendPoint = (sample: MonitorSample): MonitorTrendPoint => ({
   at: trendBucket(sample.at),
@@ -67,7 +92,8 @@ const trendPoint = (sample: MonitorSample): MonitorTrendPoint => ({
   netUp: sample.network.upBytesPerSec,
   temperature: sample.sensors?.length ? Math.max(...sample.sensors.map(reading => reading.celsius)) : null,
   fanRpm: mean((sample.fans ?? []).map(fan => fan.rpm)),
-  battery: sample.battery?.percent ?? null
+  battery: sample.battery?.percent ?? null,
+  topProcesses: topProcessesFromSample(sample)
 });
 
 export const useMonitorStore = defineStore('monitor', () => {
@@ -87,6 +113,12 @@ export const useMonitorStore = defineStore('monitor', () => {
   let fanOverrideAt = 0;
   /** Null until a detail switches to the hour view. */
   const trend = ref<MonitorTrendPoint[] | null>(null);
+  /** Own-user TCP/UDP sockets and listening ports (loaded on demand for the Connections tab & inspector). */
+  const connections = ref<NetworkConnection[]>([]);
+  const connectionsLoading = ref(false);
+  /** When paused by the user, incoming samples buffer without updating the displayed snapshot until resumed. */
+  const paused = ref(false);
+  let bufferedSamples: MonitorSampleEvent[] = [];
 
   const sample = computed(() => history.value.at(-1) ?? null);
   const modules = computed(() =>
@@ -124,6 +156,12 @@ export const useMonitorStore = defineStore('monitor', () => {
     if (generations[view] !== generation) return;
     system.value = snapshot.system;
     if (availabilityRevision === revision) available.value = snapshot.available;
+    // A paused page keeps its frozen snapshot; queue the newer shared readings until the user resumes.
+    if (paused.value && history.value.length) {
+      bufferedSamples.push(...snapshot.history);
+      if (bufferedSamples.length > HISTORY) bufferedSamples.splice(0, bufferedSamples.length - HISTORY);
+      return;
+    }
     // Refresh cached entries, retaining only readings received while the snapshot was in flight.
     const live = history.value.filter(entry => before.get(entry.at) !== entry);
     history.value = mergeReadings(mergeReadings(history.value, snapshot.history), live).slice(-HISTORY);
@@ -151,7 +189,7 @@ export const useMonitorStore = defineStore('monitor', () => {
     await unwrap(commands.monitorUnsubscribe(view)).catch(() => undefined);
   }
 
-  function applySample(next: MonitorSampleEvent) {
+  function commitSample(next: MonitorSampleEvent) {
     if (next.available != null) {
       availabilityRevision++;
       available.value = next.available;
@@ -163,17 +201,50 @@ export const useMonitorStore = defineStore('monitor', () => {
     if (trend.value) trend.value = mergeTrend(trend.value, [trendPoint(next)]);
   }
 
+  function applySample(next: MonitorSampleEvent) {
+    if (paused.value) {
+      bufferedSamples.push(next);
+      if (bufferedSamples.length > HISTORY) bufferedSamples.shift();
+      return;
+    }
+    commitSample(next);
+  }
+
   let trendGeneration = 0;
+  let trendStale = false;
+  function setPaused(next: boolean) {
+    if (paused.value === next) return;
+    paused.value = next;
+    if (next) return;
+    const pending = bufferedSamples;
+    bufferedSamples = [];
+    // With every outlet closed the buffer belongs to a page that is gone; do not replay it.
+    if (Object.keys(views.value).length) for (const entry of pending) commitSample(entry);
+    // A detail or the history tab may have fetched a newer trend while frozen; catch the live view up now.
+    if (trendStale && Object.keys(views.value).length) {
+      trendStale = false;
+      void loadTrend().catch(() => undefined);
+    }
+  }
+
   async function loadTrend() {
     const generation = ++trendGeneration;
+    // A paused chart is a frozen snapshot; keep it still and refetch once the user resumes.
+    const frozen = paused.value && trend.value != null && trend.value.length > 0;
     // Capture live points even while the first history request is still loading.
     trend.value ??= [];
     const before = new Map(trend.value.map(point => [trendBucket(point.at), point]));
     const snapshot = await unwrap(commands.monitorTrend());
     if (generation !== trendGeneration) return;
+    if (frozen) {
+      trendStale = true;
+      return;
+    }
     const live = trend.value.filter(point => before.get(trendBucket(point.at)) !== point);
     // Server averages replace earlier provisional values, but not live changes made during this request.
     trend.value = mergeTrend(trend.value, snapshot, live);
+    // Sample events buffered while paused cover only a minute; refetch once resumed to close the gap.
+    if (paused.value) trendStale = true;
   }
   /** One slot per 5 seconds over the last hour, oldest first; null where nothing was sampled (paused, asleep). */
   function trendSeries(pick: (point: MonitorTrendPoint) => number | null) {
@@ -273,6 +344,28 @@ export const useMonitorStore = defineStore('monitor', () => {
   }
   const openActivityMonitor = () => unwrap(commands.monitorOpenActivityMonitor());
   const openMenuBarSettings = () => unwrap(commands.monitorOpenMenuBarSettings());
+  async function revealProcess(pid: number) {
+    if (!(await usePermissionGateStore().require({ feature: 'monitor' }))) return false;
+    await unwrap(commands.monitorRevealProcess(pid));
+    return true;
+  }
+  let connectionsRequest: Promise<NetworkConnection[]> | null = null;
+  function loadConnections(): Promise<NetworkConnection[]> {
+    if (connectionsRequest) return connectionsRequest;
+    const isInitial = connections.value.length === 0;
+    if (isInitial) connectionsLoading.value = true;
+    const promise = unwrap(commands.monitorConnections())
+      .then(result => {
+        connections.value = result;
+        return result;
+      })
+      .finally(() => {
+        if (isInitial) connectionsLoading.value = false;
+        if (connectionsRequest === promise) connectionsRequest = null;
+      });
+    connectionsRequest = promise;
+    return promise;
+  }
 
   let helperRevision = 0;
   let helperRequest: { revision: number; promise: Promise<FanHelperStatus> } | null = null;
@@ -378,6 +471,10 @@ export const useMonitorStore = defineStore('monitor', () => {
     available,
     history,
     trend,
+    connections,
+    connectionsLoading,
+    paused,
+    setPaused,
     views,
     helper,
     residentStatus,
@@ -406,6 +503,8 @@ export const useMonitorStore = defineStore('monitor', () => {
     dismissIntro,
     menuBarStatus,
     quitApp,
+    revealProcess,
+    loadConnections,
     openActivityMonitor,
     openMenuBarSettings,
     loadHelper,

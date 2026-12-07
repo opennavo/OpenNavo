@@ -296,9 +296,13 @@ fn overlapping_pause_reasons_prevent_reads_and_wake_resets_deltas() {
 fn process(pid: u32, cpu: f64, memory: u64) -> ProcessInfo {
     ProcessInfo {
         pid,
+        ppid: 1,
         name: format!("Fixture{pid}"),
         bundle_id: Some(format!("org.example.fixture{pid}")),
         icon_path: None,
+        executable_path: None,
+        started_at: None,
+        group_key: None,
         cpu: ratio(cpu),
         memory_bytes: memory,
         disk_read_bytes_per_sec: None,
@@ -1277,11 +1281,11 @@ fn trend_averages_five_second_buckets_nulls_gaps_and_one_hour_bound() {
     sample.cpu.usage = ratio(0.2);
     sample.disk.read_bytes_per_sec = number(100.0);
     sample.at = 1000;
-    trend.add(&sample, &modules);
+    trend.add(&sample, &modules, true);
     sample.cpu.usage = ratio(0.8);
     sample.disk.read_bytes_per_sec = number(300.0);
     sample.at = 4000;
-    trend.add(&sample, &modules);
+    trend.add(&sample, &modules, true);
     let points = trend.points();
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].at, 0);
@@ -1289,19 +1293,73 @@ fn trend_averages_five_second_buckets_nulls_gaps_and_one_hour_bound() {
     assert_eq!(f64::from(points[0].disk_read.unwrap()), 200.0);
     assert!(points[0].gpu.is_none() && points[0].memory.is_none() && points[0].fan_rpm.is_none());
     sample.at = 15000;
-    trend.add(&sample, &modules);
+    trend.add(&sample, &modules, true);
     assert_eq!(trend.points().len(), 2);
     assert_eq!(trend.points()[1].at, 15000); // No artificial buckets for 5/10 seconds.
     for bucket in 4..=724 {
         sample.at = bucket * 5000;
-        trend.add(&sample, &modules);
+        trend.add(&sample, &modules, true);
     }
     let points = trend.points();
     assert_eq!(points.len(), 720);
     assert_eq!(points.first().unwrap().at, 25000);
     sample.at = 10_000_000;
-    trend.add(&sample, &modules);
+    trend.add(&sample, &modules, true);
     assert_eq!(trend.points().len(), 1);
+}
+#[test]
+fn trend_top_processes_tracks_fresh_peak_and_ignores_stale_cpu_spike() {
+    let mut trend = opennavo_desktop_lib::monitor::trend::Trend::default();
+    let mut sample = opennavo_desktop_lib::monitor::engine::empty_sample(&system());
+    let modules = [MonitorModule::Cpu].into();
+    let mk_proc = |pid: u32, name: &str, cpu: f64, mem: u64| ProcessInfo {
+        pid,
+        ppid: 1,
+        name: name.into(),
+        bundle_id: None,
+        icon_path: None,
+        executable_path: None,
+        started_at: None,
+        group_key: Some(name.into()),
+        kind: ProcessKind::App,
+        cpu: ratio(cpu),
+        memory_bytes: mem,
+        disk_read_bytes_per_sec: None,
+        disk_write_bytes_per_sec: None,
+        net_down_bytes_per_sec: None,
+        net_up_bytes_per_sec: None,
+        quittable: true,
+        is_self: false,
+        count: 1,
+    };
+
+    // Odd-second host CPU spike (0.85) with stale idle process list (`procs_refreshed = false`).
+    sample.at = 1000;
+    sample.cpu.usage = ratio(0.85);
+    sample.process_groups = Some(vec![mk_proc(10, "IdleApp", 0.02, 100_000)]);
+    trend.add(&sample, &modules, false);
+
+    // Next second arrives with refreshed process list (`procs_refreshed = true`) at 0.70 CPU.
+    // Because the 0.85 tick had stale processes, the fresh busy snapshot must win!
+    sample.at = 2000;
+    sample.cpu.usage = ratio(0.70);
+    sample.process_groups = Some(vec![
+        mk_proc(20, "Xcode", 0.55, 4_000_000_000),
+        mk_proc(21, "Clang", 0.15, 500_000_000),
+    ]);
+    trend.add(&sample, &modules, true);
+
+    // Later refreshed tick at lower CPU (0.30) must NOT overwrite the 0.70 peak snapshot.
+    sample.at = 4000;
+    sample.cpu.usage = ratio(0.30);
+    sample.process_groups = Some(vec![mk_proc(30, "Finder", 0.05, 200_000_000)]);
+    trend.add(&sample, &modules, true);
+
+    let pts = trend.points();
+    assert_eq!(pts.len(), 1);
+    assert_eq!(pts[0].top_processes.len(), 2);
+    assert_eq!(pts[0].top_processes[0].name, "Xcode");
+    assert_eq!(pts[0].top_processes[1].name, "Clang");
 }
 #[test]
 fn graphs_use_last_thirty_core_order_normalization_and_fixed_width() {

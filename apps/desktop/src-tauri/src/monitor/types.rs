@@ -113,6 +113,21 @@ pub struct MonitorSnapshot {
     pub history: Vec<MonitorSample>,
 }
 
+/// Compact summary of a top process captured inside a 5-second trend bucket for History Time-Travel.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrendProcessSummary {
+    pub pid: u32,
+    pub name: String,
+    pub bundle_id: Option<String>,
+    pub kind: ProcessKind,
+    pub count: u32,
+    pub cpu: MonitorNumber,
+    pub memory_bytes: u64,
+    pub disk_bytes_per_sec: Option<MonitorNumber>,
+    pub net_bytes_per_sec: Option<MonitorNumber>,
+}
+
 /// In-memory five-second bucket averages, oldest first, at most 720 points (one hour).
 /// Unsampled periods have no point; ratios are 0–1, rates B/s, temperature °C, fan RPM the mean.
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq)]
@@ -129,6 +144,9 @@ pub struct MonitorTrendPoint {
     pub temperature: Option<MonitorNumber>,
     pub fan_rpm: Option<MonitorNumber>,
     pub battery: Option<MonitorNumber>,
+    /// Peak top processes during this 5-second bucket (at most 10), empty for legacy/background buckets.
+    #[serde(default)]
+    pub top_processes: Vec<TrendProcessSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq)]
@@ -171,6 +189,9 @@ pub struct MonitorSample {
     /// The same for network, whose counters come from an asynchronous nettop snapshot.
     #[serde(default)]
     pub process_network_pending: bool,
+    /// Total number of processes observed in the latest process capture (0 when process capture is off).
+    #[serde(default)]
+    pub process_count: u32,
     /// Where the machine's CPU went in the last process window; null until two process captures exist.
     pub cpu_breakdown: Option<CpuBreakdown>,
     pub health: Health,
@@ -346,9 +367,20 @@ pub enum ProcessKind {
 #[serde(rename_all = "camelCase")]
 pub struct ProcessInfo {
     pub pid: u32,
+    #[serde(default)]
+    pub ppid: u32,
     pub name: String,
     pub bundle_id: Option<String>,
     pub icon_path: Option<String>,
+    /// Executable path for the current user's processes only; null for other users' or unreadable processes.
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    /// Process start timestamp in Unix milliseconds, when known.
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    /// Grouping key (`app:<bundle>` or `exe:<name>`) linking helpers to their app group.
+    #[serde(default)]
+    pub group_key: Option<String>,
     /// Whole-machine ratio; multiply by logicalCores for Activity Monitor's convention.
     pub cpu: MonitorNumber,
     pub memory_bytes: u64,
@@ -363,6 +395,43 @@ pub struct ProcessInfo {
     pub count: u32,
     /// OpenNavo itself (or the group holding it): listed, but never quittable.
     pub is_self: bool,
+}
+
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, specta::Type, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionProtocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, specta::Type, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Listen,
+    Established,
+    TimeWait,
+    CloseWait,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkConnection {
+    pub pid: u32,
+    pub process_name: String,
+    pub bundle_id: Option<String>,
+    pub kind: ProcessKind,
+    pub protocol: ConnectionProtocol,
+    pub ipv6: bool,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: Option<String>,
+    pub remote_port: Option<u16>,
+    pub state: ConnectionState,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, specta::Type, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -260,6 +260,8 @@ fn popover_permissions_are_minimal_and_main_has_every_monitor_command() {
     }
     for command in [
         "monitor_trend",
+        "monitor_connections",
+        "monitor_reveal_process",
         "monitor_quit_app",
         "monitor_open_activity_monitor",
         "monitor_menu_bar_status",

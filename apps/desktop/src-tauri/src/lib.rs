@@ -119,6 +119,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::monitor::monitor_subscribe,
             commands::monitor::monitor_unsubscribe,
             commands::monitor::monitor_trend,
+            commands::monitor::monitor_connections,
+            commands::monitor::monitor_reveal_process,
             commands::monitor::monitor_quit_app,
             commands::monitor::monitor_open_activity_monitor,
             commands::monitor::monitor_menu_bar_status,

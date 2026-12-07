@@ -23,7 +23,7 @@
     {
       "from": "地址",
       "to": "位址",
-      "keys": "^(firewall\\.|errors\\.E_FW_|securityTopics\\.firewall\\.)",
+      "keys": "^(firewall\\.|errors\\.E_FW_|securityTopics\\.firewall\\.|monitor\\.connections\\.)",
       "why": "Network addresses in the firewall are 位址"
     },
     {
