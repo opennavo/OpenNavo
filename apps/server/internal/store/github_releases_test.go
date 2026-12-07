@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -118,4 +119,24 @@ func TestGitHubReleaseOverviewBeijingBoundaryAndNoSnapshots(t *testing.T) {
 	require.Nil(t, empty.LastSnapshotAt)
 	require.Nil(t, empty.DailyStartDate)
 	require.Len(t, empty.Days, 30)
+}
+
+func TestRecordGitHubReleaseSnapshotValidation(t *testing.T) {
+	var s Store
+	now := time.Date(2026, 10, 29, 9, 0, 0, 0, time.UTC)
+	valid := GitHubReleaseAsset{ReleaseTag: "desktop-v0.1.3", AssetID: 1, AssetName: "OpenNavo_0.1.3_universal.dmg", DownloadCount: 10}
+	require.Error(t, s.RecordGitHubReleaseSnapshot(context.Background(), nil, now))
+	require.Error(t, s.RecordGitHubReleaseSnapshot(context.Background(), []GitHubReleaseAsset{valid}, time.Time{}))
+	for name, assets := range map[string][]GitHubReleaseAsset{
+		"bare desktop-v tag": {{ReleaseTag: "desktop-v", AssetID: 1, AssetName: valid.AssetName, DownloadCount: 1}},
+		"wrong tag prefix":   {{ReleaseTag: "v0.1.3", AssetID: 1, AssetName: valid.AssetName, DownloadCount: 1}},
+		"non-positive ID":    {{ReleaseTag: valid.ReleaseTag, AssetID: 0, AssetName: valid.AssetName, DownloadCount: 1}},
+		"empty asset name":   {{ReleaseTag: valid.ReleaseTag, AssetID: 1, AssetName: "", DownloadCount: 1}},
+		"negative downloads": {{ReleaseTag: valid.ReleaseTag, AssetID: 1, AssetName: valid.AssetName, DownloadCount: -1}},
+		"duplicate asset ID": {valid, valid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, s.RecordGitHubReleaseSnapshot(context.Background(), assets, now))
+		})
+	}
 }

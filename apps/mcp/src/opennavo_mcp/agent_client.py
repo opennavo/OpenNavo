@@ -43,12 +43,17 @@ REJECTION = re.compile(
     rf"rejected: ([a-z][a-z0-9_]{{0,63}})(?::(?!.*//)(?=.{{1,96}}$)({PART}(?::{PART})*))?"
 )
 URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
+BEARER = re.compile(r"(?i)\b(?:Bearer\s+)+(?!<redacted>(?:\s|$))\S+")
+MAX_REVISION_DIGITS = 18
 
 
 def clean(message: str) -> str:
-    """One printable line without URLs, at most 300 characters."""
-    text = "".join(char if char.isprintable() else " " for char in URL.sub("<url>", message))
-    return " ".join(text.split())[:300]
+    """One printable line without Bearer tokens or URLs, at most 300 characters."""
+    redacted = BEARER.sub("Bearer <redacted>", message)
+    without_urls = URL.sub("<url>", redacted)
+    printable = "".join(char if char.isprintable() else " " for char in without_urls)
+    normalized = BEARER.sub("Bearer <redacted>", printable)
+    return " ".join(normalized.split())[:300]
 
 
 class AgentError(ToolError):
@@ -74,7 +79,13 @@ class AgentError(ToolError):
 
     @property
     def current_revision(self) -> int | None:
-        if self.reason == "revision_conflict" and self.detail and self.detail.isdigit():
+        if (
+            self.reason == "revision_conflict"
+            and self.detail
+            and len(self.detail) <= MAX_REVISION_DIGITS
+            and self.detail.isascii()
+            and self.detail.isdigit()
+        ):
             return int(self.detail)
         return None
 
@@ -86,8 +97,9 @@ class AgentError(ToolError):
             "reason": self.reason,
             "detail": self.detail,
         }
-        if self.current_revision is not None:
-            error["currentRevision"] = self.current_revision
+        current_revision = self.current_revision
+        if current_revision is not None:
+            error["currentRevision"] = current_revision
         return ToolResult(str(self), {"error": error}, is_error=True)
 
 

@@ -6,7 +6,7 @@ import pytest
 from conftest import Backend
 from fastmcp import Client
 
-from opennavo_mcp.agent_client import MESSAGES, AgentError
+from opennavo_mcp.agent_client import MESSAGES, AgentError, clean
 
 
 @pytest.mark.parametrize(
@@ -234,3 +234,42 @@ async def test_network_errors_keep_redacted_message(backend: Backend) -> None:
     backend.client.http = httpx2.AsyncClient(transport=httpx2.MockTransport(fail))
     with pytest.raises(AgentError, match="^5000: Backend temporarily unavailable$"):
         await backend.client.call("listAdminPackages", "test-only-full", "203.0.113.10", "test")
+
+
+@pytest.mark.parametrize(
+    ("raw", "forbidden"),
+    [
+        ("Authorization: Bearer secret-token-123", ("secret-token-123",)),
+        ("header bearer Bearer consecutive-secret-456", ("consecutive-secret-456",)),
+        ("Bearer\x00nul-separated-secret", ("nul-separated-secret",)),
+        ("Bearer split\x00secret-tail", ("split", "secret-tail")),
+        (
+            "https://internal.example/path?h=Bearer url-overlap-secret",
+            ("internal.example", "url-overlap-secret"),
+        ),
+        (
+            "Bearer https://internal.example/token-url",
+            ("internal.example", "token-url"),
+        ),
+        ("x" * 285 + " Bearer BOUNDARYSECRET987654321", ("BOUNDARYSECRET",)),
+    ],
+)
+def test_clean_redacts_bearer_tokens_before_url_and_truncation(
+    raw: str, forbidden: tuple[str, ...]
+) -> None:
+    cleaned = clean(raw)
+    assert len(cleaned) <= 300
+    for leaked in forbidden:
+        assert leaked not in cleaned
+
+
+def test_current_revision_rejects_unicode_and_oversized_digits() -> None:
+    unicode_err = AgentError("1003", "rejected: revision_conflict:1")
+    unicode_err.detail = "\u0661\u0667"
+    assert unicode_err.current_revision is None
+    assert "currentRevision" not in (unicode_err.result().structured_content or {})["error"]
+
+    huge_err = AgentError("1003", "rejected: revision_conflict:1")
+    huge_err.detail = "9" * 5000
+    assert huge_err.current_revision is None
+    assert "currentRevision" not in (huge_err.result().structured_content or {})["error"]

@@ -50,7 +50,7 @@ func (s *Store) RecordGitHubReleaseSnapshot(ctx context.Context, assets []GitHub
 	rows := make([]githubReleaseSnapshot, 0, len(assets))
 	seen := make(map[int64]bool, len(assets))
 	for _, asset := range assets {
-		if !strings.HasPrefix(asset.ReleaseTag, "desktop-v") || asset.AssetID <= 0 || asset.AssetName == "" || asset.DownloadCount < 0 || seen[asset.AssetID] {
+		if !strings.HasPrefix(asset.ReleaseTag, "desktop-v") || len(asset.ReleaseTag) == len("desktop-v") || asset.AssetID <= 0 || asset.AssetName == "" || asset.DownloadCount < 0 || seen[asset.AssetID] {
 			return errors.New("invalid GitHub release snapshot")
 		}
 		seen[asset.AssetID] = true
