@@ -1378,7 +1378,7 @@
     "step": "第 {index} 步，共 {count} 步：{phase}",
     "remaining": "剩餘約 {time}",
     "queue": "排隊中",
-    "oneAtATime": "brew 一次只執行一個任務",
+    "oneAtATime": "任務按順序依次執行",
     "prefetch": {
       "waiting": "等待下載",
       "downloading": "正在下載",

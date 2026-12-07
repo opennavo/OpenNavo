@@ -1405,7 +1405,7 @@ const messages: MessageSchema = {
     step: 'Step {index} of {count}: {phase} | Step {index} of {count}: {phase}',
     remaining: 'About {time} left',
     queue: 'Queued',
-    oneAtATime: 'brew runs one task at a time',
+    oneAtATime: 'Tasks run one at a time',
     prefetch: {
       waiting: 'Waiting to download',
       downloading: 'Downloading',

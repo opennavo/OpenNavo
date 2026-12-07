@@ -1378,7 +1378,7 @@
     "step": "Шаг {index} из {count}: {phase} | Шаг {index} из {count}: {phase} | Шаг {index} из {count}: {phase} | Шаг {index} из {count}: {phase}",
     "remaining": "Осталось примерно {time}",
     "queue": "В очереди",
-    "oneAtATime": "brew выполняет только одну задачу за раз",
+    "oneAtATime": "Задачи выполняются по одной",
     "prefetch": {
       "waiting": "Ожидание загрузки",
       "downloading": "Загрузка",

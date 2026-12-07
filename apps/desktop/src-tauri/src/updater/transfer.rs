@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-const MAXIMUM: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAXIMUM: u64 = 1024 * 1024 * 1024;
 fn error(message: &str) -> AppError {
     AppError::new(
         match message {
@@ -38,7 +38,7 @@ struct Metadata {
 }
 
 const RETAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const CACHE_BUDGET: u64 = 2 * MAXIMUM;
+pub(crate) const CACHE_BUDGET: u64 = 2 * MAXIMUM;
 
 /// Keeps the inode locked through source verification, extraction and installation.
 /// Dropping it releases the lock and retains verified bytes for a later retry.
@@ -56,6 +56,18 @@ impl Drop for Cache {
     }
 }
 impl Cache {
+    pub fn len(&self) -> Result<u64, AppError> {
+        Ok(self.file.metadata()?.len())
+    }
+    pub async fn copy_to(&self, destination: &Path) -> Result<(), AppError> {
+        let mut output = tokio::fs::File::from_std(self.file.try_clone()?);
+        let copied = copy(&mut output, destination).await;
+        let drained = output.flush().await;
+        drop(output.into_std().await);
+        copied?;
+        drained?;
+        Ok(())
+    }
     pub fn verified(&mut self, digest: String) -> Result<(), AppError> {
         self.meta.total = Some(self.file.metadata()?.len());
         self.meta.verified_sha256 = Some(digest);
@@ -121,7 +133,26 @@ fn digest(file: &fs::File) -> Result<String, AppError> {
 }
 /// Never remove locked files or follow links. Reserve one maximum-size download
 /// within the budget; failed attempts expire after a week.
+#[cfg(test)]
 fn prune(root: &Path, keep: &Path) {
+    prune_with_budget(
+        root,
+        keep,
+        MAXIMUM,
+        CACHE_BUDGET,
+        true,
+        &std::collections::HashSet::new(),
+    );
+}
+
+fn prune_with_budget(
+    root: &Path,
+    keep: &Path,
+    reserve: u64,
+    budget: u64,
+    count_locked: bool,
+    protected: &std::collections::HashSet<String>,
+) {
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -129,11 +160,13 @@ fn prune(root: &Path, keep: &Path) {
     let mut files = vec![];
     for entry in entries.flatten() {
         let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
         if path == keep
-            || entry
-                .file_name()
-                .to_str()
-                .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || protected.contains(&name)
+            || name.len() != 64
+            || !name.bytes().all(|b| b.is_ascii_hexdigit())
             || crate::appstore::install::validate_staging(&path, unsafe { nix::libc::getuid() })
                 .is_err()
         {
@@ -156,12 +189,20 @@ fn prune(root: &Path, keep: &Path) {
         let Ok(modified) = info.modified() else {
             continue;
         };
+        if !count_locked {
+            if file.try_lock().is_err() {
+                // Active downloads are already accounted for inside `reserve`.
+                continue;
+            }
+            let _ = file.unlock();
+        }
         files.push((modified, info.len(), file));
     }
     files.sort_by_key(|(modified, _, _)| *modified);
     let mut total = files.iter().map(|(_, len, _)| *len).sum::<u64>();
+    let max_unlocked = budget.saturating_sub(reserve);
     for (modified, len, file) in files {
-        if (modified.elapsed().is_ok_and(|age| age > RETAIN) || total > CACHE_BUDGET - MAXIMUM)
+        if (modified.elapsed().is_ok_and(|age| age > RETAIN) || total > max_unlocked)
             && file.try_lock().is_ok()
         {
             if file.set_len(0).is_ok() {
@@ -199,16 +240,26 @@ fn validator(headers: &header::HeaderMap) -> Option<String> {
         .filter(|v| v.len() <= 1024)
         .map(str::to_owned)
 }
+pub(super) fn cache_key(identity: &str) -> String {
+    format!("{:x}", Sha256::digest(identity.as_bytes()))
+}
+
+pub(crate) struct BudgetPrune {
+    pub reserve: u64,
+    pub capacity: u64,
+    pub protected: std::collections::HashSet<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn fetch(
+pub(super) async fn fetch_cached(
     client: &Client,
     url: &str,
     identity: &str,
     expected: Option<u64>,
     root: &Path,
-    destination: &Path,
     cancel: Arc<AtomicBool>,
     progress: ProgressSink,
+    budget_prune: Option<&BudgetPrune>,
 ) -> Result<Cache, AppError> {
     use std::os::unix::fs::OpenOptionsExt;
     if expected.is_some_and(|n| n > MAXIMUM) {
@@ -216,9 +267,20 @@ pub(super) async fn fetch(
     }
     let root = root.join("downloads");
     directory(&root)?;
-    let cache = root.join(format!("{:x}", Sha256::digest(identity.as_bytes())));
+    let cache = root.join(cache_key(identity));
     directory(&cache)?;
-    prune(&root, &cache);
+    if let Some(bp) = budget_prune {
+        prune_with_budget(&root, &cache, bp.reserve, bp.capacity, false, &bp.protected);
+    } else {
+        prune_with_budget(
+            &root,
+            &cache,
+            MAXIMUM,
+            CACHE_BUDGET,
+            true,
+            &std::collections::HashSet::new(),
+        );
+    }
     let path = cache.join("partial");
     let file = fs::OpenOptions::new()
         .read(true)
@@ -264,17 +326,11 @@ pub(super) async fn fetch(
             false
         };
     if verified {
-        let mut output = tokio::fs::File::from_std(file.try_clone()?);
-        let copied = copy(&mut output, destination).await;
-        let drained = output.flush().await;
-        drop(output.into_std().await);
         let cache = Cache {
             file,
             meta_path,
             meta,
         };
-        copied?;
-        drained?;
         progress(&Progress {
             phase: Some(TaskPhase::Downloading),
             percent: Some(100.0),
@@ -406,9 +462,6 @@ pub(super) async fn fetch(
     if meta.total.is_some_and(|n| n != done) {
         return Err(error("download_length"));
     }
-    // Only the private task copy is ever extracted or installed. Verification
-    // will mark the locked cache reusable; an interrupted verification cannot.
-    copy(&mut output, destination).await?;
     Ok(())
     }.await;
     let drained = output.flush().await;

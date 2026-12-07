@@ -7,6 +7,7 @@ import ssl
 import sys
 import subprocess
 import tempfile
+import time
 
 payload = Path(sys.argv[1]).read_bytes()
 mode = sys.argv[2] if len(sys.argv) > 2 else "normal"
@@ -38,12 +39,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body[:len(body) // 2])
             self.wfile.flush()
             self.close_connection = True
+        elif mode == "hold" and len(requests) == 1:
+            split = len(body) // 2
+            self.wfile.write(body[:split])
+            self.wfile.flush()
+            release = Path(str(sys.argv[1]) + ".release")
+            deadline = time.monotonic() + 30.0
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            try:
+                self.wfile.write(body[split:])
+                self.wfile.flush()
+            except OSError:
+                pass
         else:
             self.wfile.write(body[start:])
     def log_message(self, *args):
         pass
 
-class Server(http.server.HTTPServer):
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Bind without the reverse-DNS lookup HTTPServer.server_bind runs synchronously.
 
     socket.getfqdn() asks the resolver, with no timeout of its own: a host whose reverse
@@ -52,6 +66,8 @@ class Server(http.server.HTTPServer):
     assignment below is required, not cosmetic: socketserver.TCPServer.server_bind
     sets only server_address, while the port this file prints comes from server_port.
     """
+
+    daemon_threads = True
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

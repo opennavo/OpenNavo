@@ -1,8 +1,8 @@
-//! Download-ahead for queued Homebrew cask updates (06 §6.3).
+//! Download-ahead for queued Homebrew cask and direct app updates (06 §6.3).
 //!
-//! Installs still run one at a time. While one task installs, the next few queued cask upgrades fetch their
-//! installers into the cache their own install will use, so the queue no longer waits download-by-download. A
-//! prefetch can never fail an update: whatever it does not download, the install downloads when its turn comes.
+//! Installs still run one at a time. While one task runs, the next few queued updates fetch their installers into the
+//! cache their own install will reuse, so the queue no longer waits download-by-download. A prefetch can never fail
+//! an update: whatever it does not download, the install downloads when its turn comes.
 use super::*;
 use tokio::sync::OwnedMutexGuard;
 
@@ -18,14 +18,17 @@ pub(super) struct Prefetch {
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) released: Arc<AtomicBool>,
+    /// Verified cache reservation held by a completed native prefetch until its install runs or is canceled.
+    pub(super) cache_budget: Arc<Mutex<Option<native::BudgetLease>>>,
 }
 
 impl Prefetch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             released: Arc::new(AtomicBool::new(false)),
+            cache_budget: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -49,6 +52,27 @@ fn is_cask_upgrade(task: &Task) -> bool {
             .target
             .as_ref()
             .is_some_and(|target| target.kind == TaskKind::Cask)
+}
+
+fn is_native_app_upgrade(task: &Task) -> bool {
+    task.op == TaskOp::Upgrade
+        && task
+            .target
+            .as_ref()
+            .is_some_and(|target| target.kind == TaskKind::App)
+        && matches!(
+            task.options.source,
+            Some(
+                UpdateSource::Sparkle
+                    | UpdateSource::Electron
+                    | UpdateSource::Github
+                    | UpdateSource::Vendor
+            )
+        )
+}
+
+fn is_prefetchable_upgrade(task: &Task) -> bool {
+    is_cask_upgrade(task) || is_native_app_upgrade(task)
 }
 
 impl TaskQueue {
@@ -79,13 +103,10 @@ impl TaskQueue {
         let Ok(tasks) = self.tasks.lock() else {
             return;
         };
-        // A single update gains nothing from a separate fetch: the install downloads it either way.
+        // A single task in the queue gains nothing from a separate fetch: it starts right away and downloads itself.
         let active = tasks
             .iter()
-            .filter(|task| {
-                is_cask_upgrade(task)
-                    && matches!(task.state, TaskState::Queued | TaskState::Running)
-            })
+            .filter(|task| matches!(task.state, TaskState::Queued | TaskState::Running))
             .count();
         if active < 2 {
             return;
@@ -103,7 +124,7 @@ impl TaskQueue {
             .iter()
             .filter(|task| {
                 task.state == TaskState::Queued
-                    && is_cask_upgrade(task)
+                    && is_prefetchable_upgrade(task)
                     && !prefetches.contains_key(&task.id)
             })
             .collect();
@@ -156,6 +177,12 @@ impl TaskQueue {
         if entry.released.swap(true, Ordering::AcqRel) {
             return;
         }
+        let dropped_budget = entry
+            .cache_budget
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        drop(dropped_budget);
         if discard {
             let _ = self.security.discard_install_cache(id);
         }
@@ -163,6 +190,80 @@ impl TaskQueue {
             prefetches.remove(id);
         }
         self.prefetch_wake.notify_one();
+    }
+
+    /// Retain a completed native prefetch's cache-only budget reservation in its slot while queued.
+    pub(super) fn store_prefetch_budget(&self, id: &str, lease: native::BudgetLease) {
+        let entry = self
+            .prefetches
+            .lock()
+            .ok()
+            .and_then(|prefetches| prefetches.get(id).cloned());
+        if let Some(entry) = entry
+            && !entry.released.load(Ordering::Acquire)
+            && !entry.cancel.load(Ordering::Acquire)
+            && self.queued_or_running(id)
+            && let Ok(mut slot) = entry.cache_budget.lock()
+        {
+            *slot = Some(lease);
+        }
+    }
+
+    /// Take the retained cache budget lease from a prefetch slot (used when its foreground install starts).
+    pub(super) fn take_prefetch_budget(&self, id: &str) -> Option<native::BudgetLease> {
+        let entry = self
+            .prefetches
+            .lock()
+            .ok()
+            .and_then(|prefetches| prefetches.get(id).cloned())?;
+        entry
+            .cache_budget
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    /// Evict finished native prefetch cache reservations (newest/lowest-priority first) to make room
+    /// for a foreground install within the shared disk budget.
+    pub(super) fn evict_finished_prefetch_budget(&self, except_task_id: &str) -> bool {
+        let candidates: Vec<(String, Prefetch)> = {
+            let Ok(tasks) = self.tasks.lock() else {
+                return false;
+            };
+            let Ok(prefetches) = self.prefetches.lock() else {
+                return false;
+            };
+            let mut list: Vec<(&Task, Prefetch)> = tasks
+                .iter()
+                .filter(|task| task.id != except_task_id && task.state == TaskState::Queued)
+                .filter_map(|task| prefetches.get(&task.id).cloned().map(|p| (task, p)))
+                .filter(|(_, p)| {
+                    p.cache_budget
+                        .lock()
+                        .map(|slot| slot.is_some())
+                        .unwrap_or(false)
+                })
+                .collect();
+            // Evict the farthest-out queued task first so earlier installs keep their verified caches.
+            list.sort_by_key(|(task, _)| std::cmp::Reverse(order(task)));
+            list.into_iter()
+                .map(|(task, prefetch)| (task.id.clone(), prefetch))
+                .collect()
+        };
+        for (id, entry) in candidates {
+            let taken = entry
+                .cache_budget
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(lease) = taken {
+                drop(lease);
+                self.set_download(&id, TaskDownload::Pending, true);
+                self.release_slot(&id, &entry, false);
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the task is still in the active queue and can therefore install from its prefetched cache.
@@ -174,21 +275,28 @@ impl TaskQueue {
             .unwrap_or(true)
     }
 
-    /// Whether Homebrew's shared cache is attributable to one task while it runs. Download-ahead only starts with
-    /// two or more active cask updates, and then several brew processes write the same cache; with fewer, this
-    /// execution is the only download. A task-private scan cache is attributable either way and replaces this.
+    /// Whether Homebrew's shared cache is attributable to one task while it runs. Direct app downloads write their
+    /// own staging cache rather than Homebrew's, so attribution is only lost when another Homebrew task is active
+    /// alongside a queued cask download-ahead. A task-private scan cache is attributable either way and replaces this.
     pub(super) fn shared_cache_attributable(&self) -> bool {
         self.tasks
             .lock()
             .map(|tasks| {
-                tasks
+                let active = tasks
                     .iter()
+                    .filter(|task| matches!(task.state, TaskState::Queued | TaskState::Running));
+                let queued_cask_upgrades = active
+                    .clone()
+                    .filter(|task| task.state == TaskState::Queued && is_cask_upgrade(task))
+                    .count();
+                let brew_tasks = active
                     .filter(|task| {
-                        is_cask_upgrade(task)
-                            && matches!(task.state, TaskState::Queued | TaskState::Running)
+                        task.target.as_ref().is_some_and(|target| {
+                            matches!(target.kind, TaskKind::Cask | TaskKind::Formula)
+                        })
                     })
-                    .count()
-                    < 2
+                    .count();
+                queued_cask_upgrades == 0 || brew_tasks < 2
             })
             .unwrap_or(false)
     }
@@ -198,6 +306,9 @@ impl TaskQueue {
         task: &Task,
         cancel: Arc<AtomicBool>,
     ) -> Result<(), AppError> {
+        if is_native_app_upgrade(task) {
+            return self.prefetch_native_app(task, cancel).await;
+        }
         let settings = self.settings()?;
         // Read the installed cask identity with update tasks, but let the download itself run alongside them:
         // holding this gate for a whole fetch would delay `brew update` by however long the download takes.
@@ -218,7 +329,7 @@ impl TaskQueue {
     }
 
     /// Progress and log lines of a queued download. The task keeps its queued state; only the download stage moves.
-    fn download_progress(
+    pub(super) fn download_progress(
         &self,
         id: &str,
         lines: &[String],
@@ -236,6 +347,9 @@ impl TaskQueue {
             // The task may already be running and waiting for this download; its card then says so.
             task.phase = Some(TaskPhase::Downloading);
             task.step_index = Some(1);
+            if task.state == TaskState::Running {
+                task.percent = progress.percent;
+            }
             task.bytes_done = progress.bytes;
             task.bytes_total = progress.total;
             task.speed_bps = progress.speed;
@@ -320,8 +434,16 @@ impl TaskQueue {
             .ok()
             .and_then(|prefetches| prefetches.get(id).cloned());
         // Claim the slot first so a concurrent abort cannot delete a cache the install is about to use.
-        if entry.is_some_and(|entry| entry.released.swap(true, Ordering::AcqRel)) {
-            return;
+        if let Some(entry) = entry {
+            if entry.released.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let dropped_budget = entry
+                .cache_budget
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            drop(dropped_budget);
         }
         if let Ok(mut prefetches) = self.prefetches.lock() {
             prefetches.remove(id);

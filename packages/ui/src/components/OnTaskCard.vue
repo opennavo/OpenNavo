@@ -36,7 +36,7 @@ export interface OnTaskCardProps {
   /** Log expansion v-model:logExpanded, expanded by default. */
   logExpanded?: boolean;
   queue?: readonly OnTaskPackage[];
-  /** Queue-row caption, e.g. brew runs one task at a time. */
+  /** Queue-row caption, e.g. Tasks run one at a time. */
   queueNote?: string;
   /** Show Cancel. */
   cancellable?: boolean;

@@ -123,7 +123,7 @@ describe('OnTaskCard', () => {
       { kind: 'formula' as const, token: 'node', name: 'node', status: '已下载，等待安装' },
       { kind: 'formula' as const, token: 'ffmpeg', name: 'ffmpeg' }
     ],
-    queueNote: 'brew 一次只运行一个任务'
+    queueNote: '任务按顺序依次执行'
   };
 
   it('Renders task headers, statistics, logs, and queues', async () => {
@@ -138,7 +138,7 @@ describe('OnTaskCard', () => {
     expect(wrapper.text()).toContain('排队中：');
     expect(wrapper.text()).toContain('node');
     expect(wrapper.text()).toContain('已下载，等待安装');
-    expect(wrapper.text()).toContain('brew 一次只运行一个任务');
+    expect(wrapper.text()).toContain('任务按顺序依次执行');
 
     const cancel = wrapper.findAll('button').find(button => button.text() === '取消');
     await cancel?.trigger('click');

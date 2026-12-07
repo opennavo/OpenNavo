@@ -331,16 +331,22 @@ export function createRunner(state: MockState, tickMs = 200, hooks: RunnerHooks 
     schedule();
   }
 
-  /** Mirrors Rust's download-ahead: cask updates behind the running one download while it installs (06 §6.3). */
+  const PREFETCH_APP_SOURCES = new Set(['sparkle', 'electron', 'github', 'vendor']);
+  const isPrefetchableUpgrade = (item: Task) =>
+    item.op === 'upgrade' &&
+    (item.target?.kind === 'cask' ||
+      (item.target?.kind === 'app' &&
+        typeof item.options.source === 'string' &&
+        PREFETCH_APP_SOURCES.has(item.options.source)));
+
+  /** Mirrors Rust's download-ahead: queued cask and direct app updates download while another task runs (06 §6.3). */
   function prefetchAhead(task: Task) {
-    if (task.op !== 'upgrade' || task.target?.kind !== 'cask') return;
     const ahead = state.active
       .filter(
         item =>
           item !== task &&
           item.state === 'queued' &&
-          item.op === 'upgrade' &&
-          item.target?.kind === 'cask' &&
+          isPrefetchableUpgrade(item) &&
           (item.download ?? 'pending') === 'pending'
       )
       .slice(0, 10);
