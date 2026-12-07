@@ -36,4 +36,4 @@ jobs:
       # A glob, not a list: a new test file under .github/scripts used to run nowhere until
       # someone remembered to add it here, and that was missed twice. These tests import only
       # node: built-ins, which is why this job needs no pnpm install.
-      - run: node --test tooling/scripts/tasks/shared.test.mjs tooling/scripts/check-secrets.test.mjs .github/scripts/*.test.mjs
+      - run: node --test tooling/scripts/tasks/shared.test.mjs tooling/scripts/check-secrets.test.mjs tooling/scripts/pre-commit.test.mjs .github/scripts/*.test.mjs

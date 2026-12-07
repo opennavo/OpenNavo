@@ -42,7 +42,11 @@ test('every API spec a generator reads reaches the frontend jobs', () => {
   // merely something: a broken pattern would otherwise assert nothing and pass.
   assert.ok(specs.includes('apps/server/api/public.openapi.yaml'), 'the discovery finds the public generator');
   for (const spec of specs) {
-    assert.equal(classify([spec]).frontend, true, `${spec} is generated into packages/api, so the frontend jobs must run`);
+    assert.equal(
+      classify([spec]).frontend,
+      true,
+      `${spec} is generated into packages/api, so the frontend jobs must run`
+    );
   }
 });
 
@@ -58,8 +62,12 @@ test('every config file in the API directory stays out of the frontend jobs', ()
     .filter(name => /\.ya?ml$/.test(name) && !generated.has(`apps/server/api/${name}`))
     .map(name => `apps/server/api/${name}`);
   // Guards a vacuous pass: the directory must yield the configs known to be there.
-  for (const known of ['apps/server/api/oapi-public.yaml', 'apps/server/api/oapi-admin.yaml',
-    'apps/server/api/redocly.yaml', 'apps/server/api/public-external.openapi.yaml']) {
+  for (const known of [
+    'apps/server/api/oapi-public.yaml',
+    'apps/server/api/oapi-admin.yaml',
+    'apps/server/api/redocly.yaml',
+    'apps/server/api/public-external.openapi.yaml'
+  ]) {
     assert.ok(files.includes(known), `the discovery finds ${known}`);
   }
   // Paths the spec rules must reject although no generator reads them either. The
@@ -84,7 +92,11 @@ test('every config file in the API directory stays out of the frontend jobs', ()
     'vendor/apps/server/api/admin.openapi.yaml'
   );
   for (const file of files) {
-    assert.equal(classify([file]).frontend, false, `${file} is not generated into packages/, so the frontend jobs must not run`);
+    assert.equal(
+      classify([file]).frontend,
+      false,
+      `${file} is not generated into packages/, so the frontend jobs must not run`
+    );
   }
 });
 
@@ -93,14 +105,16 @@ test('the mcp spec rule matches the admin spec and nothing around it', () => {
   // near-misses, plus a longer name: `xadmin.openapi.yaml` differs from the spec only
   // before `admin`, so a rule that lost its `^` would classify it as mcp.
   assert.equal(classify(['apps/server/api/admin.openapi.yaml']).mcp, true, 'the spec reaches mcp');
-  for (const file of ['apps/server/api/admin.openapi.yaml.bak',
+  for (const file of [
+    'apps/server/api/admin.openapi.yaml.bak',
     'apps/server/api/admin.openapi.yamlx',
     'sub/apps/server/api/admin.openapi.yaml',
     'vendor/apps/server/api/admin.openapi.yaml',
     // The mid-directory form: it survives a rule that kept `^` and `$` but inserted `.*`
     // after `api/`, which is the widening none of the edge forms above can see.
     'apps/server/api/sub/admin.openapi.yaml',
-    'apps/server/api/xadmin.openapi.yaml']) {
+    'apps/server/api/xadmin.openapi.yaml'
+  ]) {
     assert.equal(classify([file]).mcp, false, `${file} is not the admin spec, so it must not reach mcp`);
   }
 });
@@ -178,7 +192,11 @@ test('Desktop CI compares main pushes with its own green commits, the gate with 
 test('the spec rules reject an insertion before the name and a leading path', () => {
   const fillers = ['x', '1', '.', '_', '-', '/', 'A'];
   const prefixes = ['sub/', 'vendor/', 'x/', 'foo/bar/', 'apps/', './'];
-  for (const [spec, area] of [['public', 'frontend'], ['admin', 'frontend'], ['admin', 'mcp']]) {
+  for (const [spec, area] of [
+    ['public', 'frontend'],
+    ['admin', 'frontend'],
+    ['admin', 'mcp']
+  ]) {
     const rejected = [];
     for (const first of ['', ...fillers]) {
       for (const second of ['', ...fillers]) {
@@ -235,5 +253,29 @@ test('the spec rules accept the exact name and no generalised spelling of it', (
     for (const path of generalised[area]) {
       assert.equal(classify([path])[area], false, `the ${area} rule generalised and matches ${path}`);
     }
+  }
+});
+
+test('every interface-i18n target path reaches server CI for TestRepositoryLanguageReplay', () => {
+  // Discover every path literal referenced in loadTarget() so adding a new i18n target
+  // without updating changes.mjs fails here instead of skipping TestRepositoryLanguageReplay in CI.
+  const source = readFileSync(new URL('../../tooling/scripts/interface-i18n.mjs', import.meta.url), 'utf8');
+  const body = source.slice(source.indexOf('export function loadTarget'), source.indexOf('export function lockFile'));
+  const paths = [...body.matchAll(/['"`]((?:apps|packages)\/[^'"`$]+)['"`]/g)].map(match => {
+    const raw = match[1].replace(/\/$/, '');
+    return /\.[a-z]+$/i.test(raw) ? raw : `${raw}/en-US.json`;
+  });
+  assert.ok(paths.length >= 6, 'discovery finds all interface-i18n target paths');
+  for (const path of [...paths, 'tooling/i18n/i18n.lock.json', 'packages/shared/src/locales.json']) {
+    assert.equal(classify([path]).server, true, `${path} must reach server CI`);
+  }
+  for (const nonI18n of [
+    'apps/web/app/pages/index.vue',
+    'apps/desktop/src/main.ts',
+    'apps/desktop/src-tauri/src/main.rs',
+    'packages/shared/src/brand.ts',
+    'apps/admin/src/main.ts'
+  ]) {
+    assert.equal(classify([nonI18n]).server, false, `${nonI18n} must not reach server CI`);
   }
 });

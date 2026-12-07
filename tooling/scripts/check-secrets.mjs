@@ -26,6 +26,22 @@ for (const path of new Set(paths)) {
     console.error(`Forbidden environment file: ${path}`);
     failed = true;
   }
+  if (/\.(pem|p12|key|p8|mobileprovision)$/i.test(path)) {
+    console.error(`Forbidden key, certificate, or provisioning file: ${path}`);
+    failed = true;
+  }
+  if (/(^|\/)(gsc-service-account|bing-webmaster)\.json$/i.test(path)) {
+    console.error(`Forbidden credential file: ${path}`);
+    failed = true;
+  }
+  if (
+    /^(AGENTS\.md|CLAUDE\.md|\.codex\/|\.zcode\/|proposal\/|docs\/(?!i18n\/|legal\/|security\/DEPENDENCY_SECURITY\.md$|design\/logo\/))/.test(
+      path
+    )
+  ) {
+    console.error(`Forbidden internal file in public repository: ${path}`);
+    failed = true;
+  }
 }
 const temp = mkdtempSync(join(tmpdir(), 'opennavo-secrets-'));
 try {

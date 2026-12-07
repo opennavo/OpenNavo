@@ -18,6 +18,13 @@ export const AREAS = {
   server: [
     /^apps\/server\//,
     /^packages\/shared\/src\/locales\.json$/,
+    // TestRepositoryLanguageReplay in apps/server/internal/interfacesync replays all six
+    // interface-i18n targets; editing any target's source or translation files must run server CI.
+    /^apps\/web\/i18n\/locales\//,
+    /^apps\/desktop\/src\/i18n\//,
+    /^apps\/desktop\/src-tauri\/resources\/locales\//,
+    /^packages\/shared\/src\/messages(?:\.ts|\/)/,
+    /^apps\/admin\/src\/locales\/langs\//,
     /^tooling\/i18n\//,
     /^tooling\/scripts\/tasks\/server\.mjs$/,
     /^\.github\/workflows\/ci-server\.yml$/,
@@ -151,7 +158,8 @@ async function main() {
   // The event keeps the labels it fired with: `gh pr create --label` adds them
   // just after opening, and re-runs reuse the event. Read the current ones, so
   // labelling full-ci and re-running the workflow takes effect.
-  if (eventName === 'pull_request') payload.pull_request.labels = (await get(`/pulls/${payload.pull_request.number}`)).labels;
+  if (eventName === 'pull_request')
+    payload.pull_request.labels = (await get(`/pulls/${payload.pull_request.number}`)).labels;
   const files = eventName === 'pull_request' || eventName === 'push' ? await changedFiles(eventName, payload) : null;
   const result = plan(eventName, payload, files);
   console.log(files ? `${files.length} changed paths` : 'every area');
