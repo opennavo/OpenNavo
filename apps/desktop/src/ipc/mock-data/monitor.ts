@@ -20,8 +20,10 @@ import type {
   MonitorSnapshot,
   MonitorTrendPoint,
   MonitorView,
+  NetworkConnection,
   ProcessInfo,
-  SystemInfo
+  SystemInfo,
+  TrendProcessSummary
 } from '../bindings';
 import type { AppSettings } from '../client';
 import { createMockScheduler } from './scheduler';
@@ -49,12 +51,22 @@ const IO: Record<string, [diskRead: number, diskWrite: number, netDown: number, 
   Slack: [0.05 * MB, 0.1 * MB, 60 * KB, 20 * KB]
 };
 /** One row of the fixture: a process, the app it belongs to for the merged view, and whether it is OpenNavo itself. */
-type MockProcess = Omit<ProcessInfo, 'iconPath' | IoRates | 'count' | 'isSelf'> & { group?: string; isSelf?: boolean };
+type MockProcess = Omit<
+  ProcessInfo,
+  'iconPath' | IoRates | 'count' | 'isSelf' | 'ppid' | 'executablePath' | 'startedAt' | 'groupKey'
+> & {
+  ppid?: number;
+  executablePath?: string | null;
+  group?: string;
+  isSelf?: boolean;
+};
 const PROCESSES: MockProcess[] = [
   {
     pid: 912,
+    ppid: 1,
     name: 'Xcode',
     bundleId: 'com.apple.dt.Xcode',
+    executablePath: '/Applications/Xcode.app/Contents/MacOS/Xcode',
     cpu: 0.214,
     memoryBytes: 4.8 * GB,
     kind: 'app',
@@ -62,8 +74,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 1204,
+    ppid: 1,
     name: 'Google Chrome',
     bundleId: 'com.google.Chrome',
+    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     cpu: 0.093,
     memoryBytes: 3.6 * GB,
     kind: 'app',
@@ -72,8 +86,11 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 1211,
+    ppid: 1204,
     name: 'Google Chrome Helper (Renderer)',
     bundleId: null,
+    executablePath:
+      '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)',
     cpu: 0.052,
     memoryBytes: 1.4 * GB,
     kind: 'background',
@@ -82,8 +99,11 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 1212,
+    ppid: 1204,
     name: 'Google Chrome Helper (GPU)',
     bundleId: null,
+    executablePath:
+      '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (GPU).app/Contents/MacOS/Google Chrome Helper (GPU)',
     cpu: 0.024,
     memoryBytes: 0.6 * GB,
     kind: 'background',
@@ -92,8 +112,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 0,
+    ppid: 0,
     name: 'kernel_task',
     bundleId: null,
+    executablePath: null,
     cpu: 0.061,
     memoryBytes: 1.1 * GB,
     kind: 'system',
@@ -101,8 +123,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 401,
+    ppid: 1,
     name: 'WindowServer',
     bundleId: null,
+    executablePath: null,
     cpu: 0.048,
     memoryBytes: 820 * MB,
     kind: 'system',
@@ -110,8 +134,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 2210,
+    ppid: 1,
     name: 'Docker Desktop',
     bundleId: 'com.docker.docker',
+    executablePath: '/Applications/Docker.app/Contents/MacOS/Docker Desktop',
     cpu: 0.037,
     memoryBytes: 2.9 * GB,
     kind: 'app',
@@ -119,8 +145,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 1777,
+    ppid: 1,
     name: 'Slack',
     bundleId: 'com.tinyspeck.slackmacgap',
+    executablePath: '/Applications/Slack.app/Contents/MacOS/Slack',
     cpu: 0.021,
     memoryBytes: 1.2 * GB,
     kind: 'app',
@@ -128,8 +156,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 3110,
+    ppid: 1,
     name: 'Spotify',
     bundleId: 'com.spotify.client',
+    executablePath: '/Applications/Spotify.app/Contents/MacOS/Spotify',
     cpu: 0.015,
     memoryBytes: 640 * MB,
     kind: 'app',
@@ -137,8 +167,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 520,
+    ppid: 1,
     name: 'mds_stores',
     bundleId: null,
+    executablePath: null,
     cpu: 0.012,
     memoryBytes: 210 * MB,
     kind: 'system',
@@ -146,8 +178,10 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 688,
+    ppid: 1,
     name: 'Dropbox',
     bundleId: 'com.getdropbox.dropbox',
+    executablePath: '/Applications/Dropbox.app/Contents/MacOS/Dropbox',
     cpu: 0.004,
     memoryBytes: 2.2 * GB,
     kind: 'background',
@@ -155,13 +189,147 @@ const PROCESSES: MockProcess[] = [
   },
   {
     pid: 4021,
+    ppid: 1,
     name: 'OpenNavo',
     bundleId: 'org.opennavo.desktop',
+    executablePath: '/Applications/OpenNavo.app/Contents/MacOS/opennavo-desktop',
     cpu: 0.008,
     memoryBytes: 180 * MB,
     kind: 'app',
     quittable: false,
     isSelf: true
+  }
+];
+const CONNECTIONS: NetworkConnection[] = [
+  {
+    pid: 4021,
+    processName: 'OpenNavo',
+    bundleId: 'org.opennavo.desktop',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '127.0.0.1',
+    localPort: 1420,
+    remoteAddr: null,
+    remotePort: null,
+    state: 'listen'
+  },
+  {
+    pid: 2210,
+    processName: 'Docker Desktop',
+    bundleId: 'com.docker.docker',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '0.0.0.0',
+    localPort: 3000,
+    remoteAddr: null,
+    remotePort: null,
+    state: 'listen'
+  },
+  {
+    pid: 912,
+    processName: 'Xcode',
+    bundleId: 'com.apple.dt.Xcode',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: true,
+    localAddr: '::1',
+    localPort: 5173,
+    remoteAddr: null,
+    remotePort: null,
+    state: 'listen'
+  },
+  {
+    pid: 2210,
+    processName: 'Docker Desktop',
+    bundleId: 'com.docker.docker',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: true,
+    localAddr: '::',
+    localPort: 5432,
+    remoteAddr: null,
+    remotePort: null,
+    state: 'listen'
+  },
+  {
+    pid: 2210,
+    processName: 'Docker Desktop',
+    bundleId: 'com.docker.docker',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '127.0.0.1',
+    localPort: 8080,
+    remoteAddr: null,
+    remotePort: null,
+    state: 'listen'
+  },
+  {
+    pid: 1204,
+    processName: 'Google Chrome',
+    bundleId: 'com.google.Chrome',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '192.168.1.23',
+    localPort: 51204,
+    remoteAddr: '140.82.121.4',
+    remotePort: 443,
+    state: 'established'
+  },
+  {
+    pid: 1204,
+    processName: 'Google Chrome',
+    bundleId: 'com.google.Chrome',
+    kind: 'app',
+    protocol: 'udp',
+    ipv6: false,
+    localAddr: '192.168.1.23',
+    localPort: 51289,
+    remoteAddr: '142.250.199.46',
+    remotePort: 443,
+    state: 'other'
+  },
+  {
+    pid: 1777,
+    processName: 'Slack',
+    bundleId: 'com.tinyspeck.slackmacgap',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '192.168.1.23',
+    localPort: 51402,
+    remoteAddr: '3.162.41.18',
+    remotePort: 443,
+    state: 'established'
+  },
+  {
+    pid: 688,
+    processName: 'Dropbox',
+    bundleId: 'com.getdropbox.dropbox',
+    kind: 'background',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '192.168.1.23',
+    localPort: 51540,
+    remoteAddr: '162.125.6.18',
+    remotePort: 443,
+    state: 'established'
+  },
+  {
+    pid: 4021,
+    processName: 'OpenNavo',
+    bundleId: 'org.opennavo.desktop',
+    kind: 'app',
+    protocol: 'tcp',
+    ipv6: false,
+    localAddr: '192.168.1.23',
+    localPort: 52044,
+    remoteAddr: '104.18.32.7',
+    remotePort: 443,
+    state: 'established'
   }
 ];
 // Rust aggregates thermal zones under a fixed vocabulary and stable keys (monitor M2); the frontend localizes the names.
@@ -353,10 +521,15 @@ export function createMonitorMock({ tickMs, flags, settings, updateSettings }: M
     const scale = weight > 0 ? Math.min(1, (0.75 * cpu) / weight) : 0;
     const listed: ProcessInfo[] | null =
       withProcesses || wanted.size
-        ? processes.map(({ group: _group, isSelf, ...entry }) => {
+        ? processes.map(({ group, isSelf, ppid, executablePath, ...entry }) => {
             const [read, write, down, up] = IO[entry.name] ?? [0, 0, 0, 0];
+            const groupKey = group ? `app:${group}` : `exe:${entry.name}`;
             return {
               ...entry,
+              ppid: ppid ?? 1,
+              executablePath: executablePath ?? null,
+              startedAt: system.bootedAt + (entry.pid % 500) * 60_000,
+              groupKey,
               cpu: entry.cpu * scale,
               count: 1,
               isSelf: isSelf ?? false,
@@ -450,6 +623,7 @@ export function createMonitorMock({ tickMs, flags, settings, updateSettings }: M
       processGroups: listed ? mergeProcesses(listed, processes) : null,
       processDiskPending: false,
       processNetworkPending: false,
+      processCount: listed ? listed.length + 128 : 0,
       cpuBreakdown: listed ? breakdown(listed, cpu) : null,
       health: {
         level: issues.some(issue => issue.level === 'critical') ? 'critical' : issues.length ? 'attention' : 'good',
@@ -502,12 +676,25 @@ export function createMonitorMock({ tickMs, flags, settings, updateSettings }: M
     /** The last hour at 5-second steps; ten minutes asleep half an hour ago leave a gap, as in Rust (M3). */
     monitor_trend: (): MonitorTrendPoint[] => {
       const now = Math.floor(Date.now() / 5000) * 5000;
+      const snapshotProcs = (factor: number): TrendProcessSummary[] =>
+        processes.slice(0, 6).map(p => ({
+          pid: p.pid,
+          name: p.name,
+          bundleId: p.bundleId,
+          kind: p.kind,
+          count: p.group === 'Google Chrome' ? 3 : 1,
+          cpu: clamp(p.cpu * factor, 0.005, 0.92),
+          memoryBytes: p.memoryBytes,
+          diskBytesPerSec: (IO[p.name]?.[0] ?? 0) + (IO[p.name]?.[1] ?? 0),
+          netBytesPerSec: (IO[p.name]?.[2] ?? 0) + (IO[p.name]?.[3] ?? 0)
+        }));
       return Array.from({ length: 720 }, (_, index) => {
         const at = now - (719 - index) * 5000;
         const wave = Math.sin(index / 37) * 0.5 + 0.5;
+        const cpuVal = clamp(cpu * 0.6 + wave * 0.35, 0.02, 1);
         return {
           at,
-          cpu: clamp(cpu * 0.6 + wave * 0.35, 0.02, 1),
+          cpu: cpuVal,
           gpu: clamp(0.1 + wave * 0.2, 0, 1),
           memory: flags.has('mem-pressure') ? 0.94 : 0.62,
           diskRead: (2 + wave * 18) * MB,
@@ -516,10 +703,13 @@ export function createMonitorMock({ tickMs, flags, settings, updateSettings }: M
           netUp: (20 + wave * 90) * KB,
           temperature: 46 + wave * 22,
           fanRpm: hasFans ? 1200 + wave * 1800 : null,
-          battery: hasBattery ? clamp(0.62 + index * 0.0004, 0, 1) : null
+          battery: hasBattery ? clamp(0.62 + index * 0.0004, 0, 1) : null,
+          topProcesses: snapshotProcs(0.8 + wave * 1.4)
         };
       }).filter((_, index) => index < 300 || index >= 420);
     },
+    monitor_connections: (): NetworkConnection[] => CONNECTIONS.filter(c => processes.some(p => p.pid === c.pid)),
+    monitor_reveal_process: () => null,
     monitor_unsubscribe: args => {
       views.delete(args.view as MonitorView);
       reschedule();

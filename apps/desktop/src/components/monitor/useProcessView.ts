@@ -3,7 +3,8 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 /** One entry per process, or processes merged by app (a browser's helpers) or executable (twelve `compile`s). */
 export type ProcessView = 'process' | 'app';
 
-const KEY = 'opennavo.monitor.processView';
+export const PROCESS_VIEW_KEY = 'opennavo.monitor.processView';
+const KEY = PROCESS_VIEW_KEY;
 const read = (): ProcessView => {
   try {
     return localStorage.getItem(KEY) === 'app' ? 'app' : 'process';

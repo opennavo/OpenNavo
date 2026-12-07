@@ -626,6 +626,14 @@ impl Sampler {
             .cloned()
             .ok_or_else(|| AppError::new("E_PROCESS_NOT_QUITTABLE", "monitor_quit_app"))
     }
+    pub fn reveal_target(&self, pid: u32) -> Result<RawProcess, AppError> {
+        self.lock()?
+            .engine
+            .identities
+            .get(&pid)
+            .cloned()
+            .ok_or_else(|| AppError::new("E_MONITOR_UNAVAILABLE", "monitor_reveal_process"))
+    }
     /// Shared with the read-only performance harness. No native work runs without an effective plan.
     pub fn tick(&self, now: u64, at: i64) -> Result<Option<Publication>, AppError> {
         self.tick_inner(now, at, false)
@@ -826,50 +834,16 @@ impl Sampler {
             .deltas
             .retain_process_io(extras.process_disk, extras.process_network);
         let previous_available = state.engine.available.clone();
-        let sample =
-            state
-                .engine
-                .sample_read(frame, &plan.modules, &read_modules, plan.processes, now, at);
-        let latest = &mut state.engine.latest;
-        for items in [&mut latest.processes, &mut latest.process_groups]
-            .into_iter()
-            .flatten()
-        {
-            for p in items.iter_mut() {
-                if !extras.process_disk {
-                    p.disk_read_bytes_per_sec = None;
-                    p.disk_write_bytes_per_sec = None;
-                }
-                if !extras.process_network {
-                    p.net_down_bytes_per_sec = None;
-                    p.net_up_bytes_per_sec = None;
-                }
-            }
-            *items = super::engine::top_processes_io(
-                std::mem::take(items),
-                extras.process_disk,
-                extras.process_network,
-            );
-        }
-        if !extras.process_disk {
-            latest.process_disk_pending = false;
-        }
-        if !extras.process_network {
-            latest.process_network_pending = false;
-        }
-        let mut sample = sample;
-        sample.processes = state.engine.latest.processes.clone();
-        sample.process_groups = state.engine.latest.process_groups.clone();
-        sample.process_disk_pending = state.engine.latest.process_disk_pending;
-        sample.process_network_pending = state.engine.latest.process_network_pending;
-        sample.cpu_breakdown = state.engine.latest.cpu_breakdown.clone();
-        if let Some(last) = state.engine.history.back_mut() {
-            last.processes = sample.processes.clone();
-            last.process_groups = sample.process_groups.clone();
-            last.process_disk_pending = sample.process_disk_pending;
-            last.process_network_pending = sample.process_network_pending;
-            last.cpu_breakdown = sample.cpu_breakdown.clone();
-        }
+        let sample = state.engine.sample_read_with_io(
+            frame,
+            &plan.modules,
+            &read_modules,
+            plan.processes,
+            extras.process_disk,
+            extras.process_network,
+            now,
+            at,
+        );
         let alerts = state.alerts.evaluate(&sample.health, now);
         let menu_due = previous_available != state.engine.available
             || state

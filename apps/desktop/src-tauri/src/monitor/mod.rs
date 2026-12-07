@@ -3,6 +3,7 @@ pub mod battery;
 #[cfg(target_os = "macos")]
 mod cf;
 pub mod collect;
+pub mod connections;
 pub mod engine;
 #[cfg(target_os = "macos")]
 pub mod extras;

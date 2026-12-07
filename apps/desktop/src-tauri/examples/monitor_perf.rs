@@ -204,7 +204,7 @@ fn main() {
         let at = chrono::Utc::now().timestamp_millis().div_euclid(5000) * 5000;
         for bucket in 0..720 {
             s.at = at - (719 - bucket) * 5000;
-            hour.add(&s, &[MonitorModule::Cpu].into());
+            hour.add(&s, &[MonitorModule::Cpu].into(), true);
         }
     }
     let mut trend_at = None;
@@ -241,7 +241,7 @@ fn main() {
                     }
                 }
                 if mode == "hour" && trend_at.is_none_or(|at| now - at >= 5000) {
-                    hour.add(&p.sample, &[MonitorModule::Cpu].into());
+                    hour.add(&p.sample, &[MonitorModule::Cpu].into(), true);
                     std::hint::black_box(serde_json::to_vec(&hour.points()).unwrap());
                     std::hint::black_box(sampler.trend().unwrap());
                     trend_at = Some(now);
@@ -570,9 +570,13 @@ mod snapshot_tests {
         sample.disk.devices = Some(vec![]);
         sample.processes = Some(vec![ProcessInfo {
             pid: 42,
+            ppid: 1,
             name: "Fixture App".into(),
             bundle_id: None,
             icon_path: None,
+            executable_path: None,
+            started_at: None,
+            group_key: None,
             cpu: MonitorNumber::default(),
             memory_bytes: 100,
             disk_read_bytes_per_sec: Some(MonitorNumber::default()),

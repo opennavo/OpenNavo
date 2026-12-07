@@ -67,6 +67,8 @@ commands.allow = [
   "monitor_subscribe",
   "monitor_unsubscribe",
   "monitor_trend",
+  "monitor_connections",
+  "monitor_reveal_process",
   "monitor_quit_app",
   "monitor_open_activity_monitor",
   "monitor_menu_bar_status",

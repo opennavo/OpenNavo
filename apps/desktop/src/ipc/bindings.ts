@@ -86,6 +86,10 @@ export const commands = {
 	monitorUnsubscribe: (view: MonitorView) => typedError<null, AppError>(__TAURI_INVOKE("monitor_unsubscribe", { view })),
 	/**  Shared in-memory one-hour trend, oldest first. */
 	monitorTrend: () => typedError<MonitorTrendPoint[], AppError>(__TAURI_INVOKE("monitor_trend")),
+	/**  Own-user active TCP/UDP sockets and listening ports (libproc, no sudo). */
+	monitorConnections: () => typedError<NetworkConnection[], AppError>(__TAURI_INVOKE("monitor_connections")),
+	/**  Reveal an own-user running process's app bundle or executable in Finder. */
+	monitorRevealProcess: (pid: number) => typedError<null, AppError>(__TAURI_INVOKE("monitor_reveal_process", { pid })),
 	monitorQuitApp: (pid: number) => typedError<null, AppError>(__TAURI_INVOKE("monitor_quit_app", { pid })),
 	monitorOpenActivityMonitor: () => typedError<null, AppError>(__TAURI_INVOKE("monitor_open_activity_monitor")),
 	monitorMenuBarStatus: () => typedError<MenuBarItemStatus[], AppError>(__TAURI_INVOKE("monitor_menu_bar_status")),
@@ -937,6 +941,10 @@ export type ConfirmItemView = {
 	 */
 	note: string | null,
 };
+
+export type ConnectionProtocol = "tcp" | "udp";
+
+export type ConnectionState = "listen" | "established" | "time_wait" | "close_wait" | "other";
 
 /**
  *  How the machine's busy share was spent over one process window (all ratios of the whole machine).
@@ -1823,6 +1831,8 @@ export type MonitorSample = {
 	processDiskPending?: boolean,
 	/**  The same for network, whose counters come from an asynchronous nettop snapshot. */
 	processNetworkPending?: boolean,
+	/**  Total number of processes observed in the latest process capture (0 when process capture is off). */
+	processCount?: number,
 	/**  Where the machine's CPU went in the last process window; null until two process captures exist. */
 	cpuBreakdown: CpuBreakdown | null,
 	health: Health,
@@ -1864,9 +1874,25 @@ export type MonitorTrendPoint = {
 	temperature: number | null,
 	fanRpm: number | null,
 	battery: number | null,
+	/**  Peak top processes during this 5-second bucket (at most 10), empty for legacy/background buckets. */
+	topProcesses?: TrendProcessSummary[],
 };
 
 export type MonitorView = "page" | "detail" | "popover";
+
+export type NetworkConnection = {
+	pid: number,
+	processName: string,
+	bundleId: string | null,
+	kind: ProcessKind,
+	protocol: ConnectionProtocol,
+	ipv6: boolean,
+	localAddr: string,
+	localPort: number,
+	remoteAddr: string | null,
+	remotePort: number | null,
+	state: ConnectionState,
+};
 
 export type NetworkKind = "wifi" | "ethernet" | "vpn" | "other";
 
@@ -2045,9 +2071,16 @@ export type PrivacyPane = "app_management" | "notifications" | "full_disk_access
 
 export type ProcessInfo = {
 	pid: number,
+	ppid?: number,
 	name: string,
 	bundleId: string | null,
 	iconPath: string | null,
+	/**  Executable path for the current user's processes only; null for other users' or unreadable processes. */
+	executablePath?: string | null,
+	/**  Process start timestamp in Unix milliseconds, when known. */
+	startedAt?: number | null,
+	/**  Grouping key (`app:<bundle>` or `exe:<name>`) linking helpers to their app group. */
+	groupKey?: string | null,
 	/**  Whole-machine ratio; multiply by logicalCores for Activity Monitor's convention. */
 	cpu: number,
 	memoryBytes: number,
@@ -2546,6 +2579,19 @@ export type TaskTarget = {
 export type TaskTrigger = "manual" | "schedule" | "deeplink" | "mcp" | "bundle" | "retry";
 
 export type TaskUpdated = Task;
+
+/**  Compact summary of a top process captured inside a 5-second trend bucket for History Time-Travel. */
+export type TrendProcessSummary = {
+	pid: number,
+	name: string,
+	bundleId: string | null,
+	kind: ProcessKind,
+	count: number,
+	cpu: number,
+	memoryBytes: number,
+	diskBytesPerSec: number | null,
+	netBytesPerSec: number | null,
+};
 
 export type UninstallChoice = {
 	appId: string,

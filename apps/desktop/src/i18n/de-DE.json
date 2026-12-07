@@ -27,6 +27,7 @@
     "name": "OpenNavo"
   },
   "nav": {
+    "developerMap": "Entwicklerkarte",
     "browse": "Stöbern",
     "lists": "Listen",
     "tools": "Werkzeuge",
@@ -47,8 +48,7 @@
     "securityBadge": "{count} Eintrag erfordert Aufmerksamkeit | {count} Einträge erfordern Aufmerksamkeit",
     "webapps": "Web-Apps",
     "firewall": "App-Firewall",
-    "firewallBadge": "{count} Verbindung wartet auf Bestätigung | {count} Verbindungen warten auf Bestätigung",
-    "developerMap": "Entwicklerkarte"
+    "firewallBadge": "{count} Verbindung wartet auf Bestätigung | {count} Verbindungen warten auf Bestätigung"
   },
   "env": {
     "label": "Homebrew",
@@ -112,6 +112,8 @@
     "description": "Das lokale Verzeichnis wird angezeigt. Screenshots, Versionsverlauf und Sammlungen benötigen eine Internetverbindung."
   },
   "discover": {
+    "developerPicks": "Entwicklerauswahl",
+    "developerPicksHint": "Veröffentlichte Einreichungen von Entwicklern",
     "featured": "Auswahl der Woche",
     "viewDetails": "Details ansehen",
     "allCategories": "Alle",
@@ -122,9 +124,7 @@
     "recentlyUpdatedHint": "Apps mit neuen Versionen",
     "collections": "Sammlungen",
     "installCollection": "Sammlung installieren",
-    "collectionCount": "{title} · {count} App | {title} · {count} Apps",
-    "developerPicks": "Entwicklerauswahl",
-    "developerPicksHint": "Veröffentlichte Einreichungen von Entwicklern"
+    "collectionCount": "{title} · {count} App | {title} · {count} Apps"
   },
   "categories": {
     "title": "Kategorien",
@@ -610,9 +610,17 @@
       "homebrew": "Homebrew",
       "app_store": "App Store",
       "other": "Sonstige",
+      "electron": "Electron",
       "direct": "Manuell installiert",
-      "pkg": "PKG-Installation",
-      "electron": "Electron"
+      "pkg": "PKG-Installation"
+    },
+    "runtime": {
+      "electron": "Electron",
+      "confidence": {
+        "confirmed": "Electron-Framework bestätigt",
+        "high": "Hohe Gewissheit",
+        "possible": "Möglicherweise Electron"
+      }
     },
     "sourceFilter": "Nach Quelle filtern",
     "unused": "Lange ungenutzt",
@@ -639,14 +647,6 @@
       "show": "Nur diese Apps anzeigen",
       "all": "Alle Apps anzeigen",
       "none": "Jede App wurde in den letzten {days} Tagen geöffnet."
-    },
-    "runtime": {
-      "electron": "Electron",
-      "confidence": {
-        "confirmed": "Electron-Framework bestätigt",
-        "high": "Hohe Gewissheit",
-        "possible": "Möglicherweise Electron"
-      }
     }
   },
   "updates": {
@@ -1606,10 +1606,18 @@
       "vendor": "Entwickler",
       "arch": "Architektur",
       "source": "Quelle",
+      "runtime": "Laufzeit",
       "updater": "Update-Methode",
       "installedAt": "Installiert am",
-      "lastUsed": "Zuletzt geöffnet",
-      "runtime": "Laufzeit"
+      "lastUsed": "Zuletzt geöffnet"
+    },
+    "runtime": {
+      "title": "Laufzeiterkennung",
+      "confidence": {
+        "confirmed": "Das Electron-Framework wurde in dieser App gefunden.",
+        "high": "Ein Electron-Helper und ein ASAR-Paket wurden gefunden.",
+        "possible": "Ein ASAR-Paket wurde gefunden; dies könnte eine Electron-App sein."
+      }
     },
     "updaterNone": "OpenNavo kann diese App noch nicht aktualisieren",
     "arch": {
@@ -1623,15 +1631,7 @@
       "managed": "Diese App wird vom Administrator verwaltet und kann hier nicht deinstalliert werden."
     },
     "uninstall": "Deinstallieren",
-    "unknown": "Unbekannt",
-    "runtime": {
-      "title": "Laufzeiterkennung",
-      "confidence": {
-        "confirmed": "Das Electron-Framework wurde in dieser App gefunden.",
-        "high": "Ein Electron-Helper und ein ASAR-Paket wurden gefunden.",
-        "possible": "Ein ASAR-Paket wurde gefunden; dies könnte eine Electron-App sein."
-      }
-    }
+    "unknown": "Unbekannt"
   },
   "uninstall": {
     "title": "{name} deinstallieren?",
@@ -1843,17 +1843,17 @@
       "dev_caches": "Entwickler-Caches",
       "ai_caches": "Caches von KI-Werkzeugen",
       "ai_history": "KI-Verlauf",
+      "local_models": "Lokale Modelle",
       "homebrew": "Homebrew-Downloads & alte Versionen",
       "temp": "Temporäre Dateien",
       "leftovers": "Reste gelöschter Apps",
       "installers": "Alte Installationsprogramme",
       "project_artifacts": "Projekt-Build-Dateien",
+      "project_checkouts": "Git-Worktrees und doppelte Klone",
       "trash": "Papierkorb",
       "device_backups": "iPhone- und iPad-Backups & Xcode-Archive",
       "large_files": "Große und alte Dateien",
-      "docker": "Freigebbarer Docker-Speicher",
-      "project_checkouts": "Git-Worktrees und doppelte Klone",
-      "local_models": "Lokale Modelle"
+      "docker": "Freigebbarer Docker-Speicher"
     },
     "categoryHints": {
       "app_caches": "Von Apps erstellte Caches; werden nach dem Löschen automatisch neu erstellt",
@@ -1862,17 +1862,17 @@
       "dev_caches": "Werden beim nächsten Build oder Installieren erneut erstellt oder geladen",
       "ai_caches": "Caches, Protokolle und abgebrochene Downloads von KI-Werkzeugen; Sitzungen, Erinnerungen und Anmeldedaten bleiben",
       "ai_history": "Die Ordner bleiben schreibgeschützt; alte Aufzeichnungen lassen sich einzeln in den Papierkorb verschieben",
+      "local_models": "Lokale Modellgewichte von Ollama, LM Studio, Hugging Face, Jan und GPT4All; es werden nur Modelldateien aufgelistet, Chats, Datensätze und Indizes lokaler Dokumente bleiben erhalten",
       "homebrew": "Entspricht brew cleanup: alte Versionen und Download-Caches",
       "temp": "Seit 3 Tagen unveränderte, nicht geöffnete temporäre Dateien",
       "leftovers": "Die App ist nicht mehr auf diesem Mac, diese Dateien sind geblieben",
       "installers": "dmg- und pkg-Dateien in Downloads und auf dem Schreibtisch; für installierte Apps vorausgewählt",
       "project_artifacts": "node_modules, target, build usw. in seit 30 Tagen unveränderten Projekten; durch Installation der Abhängigkeiten oder erneuten Build wiederherstellbar",
+      "project_checkouts": "Vorerst schreibgeschützt: verknüpfte Worktrees und saubere Klone mit gemeinsamer Origin, damit der Speicherbedarf vor dem späteren Entfernen sichtbar ist",
       "trash": "Auswählen leert den Papierkorb unwiderruflich",
       "device_backups": "Nach Leeren des Papierkorbs können Backups keine Geräte mehr wiederherstellen und Archive keine Absturzprotokolle mehr auflösen",
       "large_files": "Dateien über 1 GB, seit 90 Tagen nicht geöffnet",
-      "docker": "Mit Docker-Bereinigungsbefehlen gelöscht, nie vorausgewählt; Volumes werden nur angezeigt, nicht bereinigt",
-      "project_checkouts": "Vorerst schreibgeschützt: verknüpfte Worktrees und saubere Klone mit gemeinsamer Origin, damit der Speicherbedarf vor dem späteren Entfernen sichtbar ist",
-      "local_models": "Lokale Modellgewichte von Ollama, LM Studio, Hugging Face, Jan und GPT4All; es werden nur Modelldateien aufgelistet, Chats, Datensätze und Indizes lokaler Dokumente bleiben erhalten"
+      "docker": "Mit Docker-Bereinigungsbefehlen gelöscht, nie vorausgewählt; Volumes werden nur angezeigt, nicht bereinigt"
     },
     "scan": {
       "starting": "Scan wird vorbereitet",
@@ -1913,11 +1913,11 @@
       "busy": "Werkzeug läuft",
       "recent": "Kürzlich geändert",
       "git_tracked": "Enthält von Git erfasste Dateien",
+      "too_many": "{count} weiterer nicht angezeigt | {count} weitere nicht angezeigt",
       "protected": "Geschützt",
       "permission": "Keine Berechtigung",
       "tool_stopped": "Läuft nicht; öffnen und erneut scannen, um freigebbaren Speicher zu sehen",
-      "volumes": "Volumes können Datenbanken und andere Daten enthalten; nur angezeigt, nie bereinigt",
-      "too_many": "{count} weiterer nicht angezeigt | {count} weitere nicht angezeigt"
+      "volumes": "Volumes können Datenbanken und andere Daten enthalten; nur angezeigt, nie bereinigt"
     },
     "reasons": {
       "build_leaf": "Inkrementeller Build",
@@ -1926,6 +1926,16 @@
       "build_artifact_costHint": "Der nächste Build kompiliert alles neu; das kann dauern.",
       "ai_history": "Nur Lesen",
       "ai_historyHint": "Der Ordner bleibt schreibgeschützt; ältere Aufzeichnungen werden einzeln angezeigt und können in den Papierkorb verschoben werden.",
+      "ai_history_file": "Alte Sitzungsdatei",
+      "ai_history_fileHint": "Verschiebt diese Aufzeichnung in den Papierkorb; nach dem Leeren ist sie nicht wiederherstellbar. Es werden nur Dateien älter als 30 Tage angezeigt.",
+      "local_model": "Lokales Modell",
+      "local_modelHint": "Verschiebt die ausgewählten Modelldaten in den Papierkorb; das Tool lädt die Gewichte bei Bedarf erneut herunter. Chats und Indizes lokaler Dokumente bleiben erhalten.",
+      "worktree": "Verknüpfter Worktree",
+      "worktreeHint": "Das Entfernen dieses Worktrees löscht seinen Arbeitsordner; Branch und Hauptrepository bleiben. Git verweigert es bei nicht committeten Änderungen.",
+      "duplicate_checkout": "Doppelter Klon",
+      "duplicate_checkoutHint": "Ein sauberer Clone ohne nicht gepushte Commits. Beim Entfernen wandert der Ordner in den Papierkorb.",
+      "orphan_worktree": "Verwaister Worktree",
+      "orphanWorktreeHint": "Defekter Worktree: Die Git-Metadaten fehlen, daher wird nur der belegte Speicher angezeigt.",
       "orphan_service": "Hintergrunddienst",
       "installer_installed": "Installiert",
       "device_support_latest": "Neueste Version",
@@ -1937,17 +1947,7 @@
       "docker_build_cache": "Build-Cache",
       "docker_build_cacheHint": "Der nächste Image-Build dauert länger; das Ergebnis bleibt gleich.",
       "docker_containers": "Gestoppte Container",
-      "docker_containersHint": "Änderungen innerhalb dieser Container werden ebenfalls gelöscht; Volumes bleiben erhalten.",
-      "worktree": "Verknüpfter Worktree",
-      "worktreeHint": "Das Entfernen dieses Worktrees löscht seinen Arbeitsordner; Branch und Hauptrepository bleiben. Git verweigert es bei nicht committeten Änderungen.",
-      "duplicate_checkout": "Doppelter Klon",
-      "duplicate_checkoutHint": "Ein sauberer Clone ohne nicht gepushte Commits. Beim Entfernen wandert der Ordner in den Papierkorb.",
-      "orphan_worktree": "Verwaister Worktree",
-      "orphanWorktreeHint": "Defekter Worktree: Die Git-Metadaten fehlen, daher wird nur der belegte Speicher angezeigt.",
-      "ai_history_file": "Alte Sitzungsdatei",
-      "ai_history_fileHint": "Verschiebt diese Aufzeichnung in den Papierkorb; nach dem Leeren ist sie nicht wiederherstellbar. Es werden nur Dateien älter als 30 Tage angezeigt.",
-      "local_model": "Lokales Modell",
-      "local_modelHint": "Verschiebt die ausgewählten Modelldaten in den Papierkorb; das Tool lädt die Gewichte bei Bedarf erneut herunter. Chats und Indizes lokaler Dokumente bleiben erhalten."
+      "docker_containersHint": "Änderungen innerhalb dieser Container werden ebenfalls gelöscht; Volumes bleiben erhalten."
     },
     "item": {
       "command": "Befehl",
@@ -2081,6 +2081,151 @@
     "subtitleLoading": "Informationen zu diesem Mac werden gelesen",
     "menuBarButton": "Menüleiste · {count} Eintrag | Menüleiste · {count} Einträge",
     "waiting": "Wird gelesen…",
+    "searchPlaceholder": "Nach Prozess, PID, Bundle-ID oder Port filtern…",
+    "clearSearch": "Suche löschen",
+    "tabs": {
+      "processes": "Prozesse",
+      "performance": "Leistung",
+      "history": "Verlauf",
+      "connections": "Verbindungen & Ports"
+    },
+    "table": {
+      "processCountHeader": "{count} Prozess | {count} Prozesse",
+      "colName": "Name",
+      "colPid": "PID",
+      "colDiskRead": "Festplatte Lesen",
+      "colDiskWrite": "Festplatte Schreiben",
+      "groupApps": "Apps",
+      "groupBg": "Hintergrund",
+      "groupSys": "System & Kernel",
+      "viewApp": "Nach App",
+      "viewTree": "Baum",
+      "viewFlat": "Liste",
+      "hideSystem": "Systemprozesse ausblenden",
+      "showSystem": "Systemprozesse einblenden",
+      "toggleChildren": "Unterprozesse ein- oder ausklappen",
+      "cpuTooltip": "{share} des Mac · ≈{cores} Kerne · Aktivitätsanzeige {activity}",
+      "scaleHint": "Für Aktivitätsanzeige-Skala zeigen; Rechtsklick für Aktionen",
+      "hoverFrozen": "Reihenfolge beim Zeigen eingefroren; Werte aktualisieren weiter",
+      "noMatches": "Keine Prozesse passend zu „{query}“",
+      "copiedPid": "PID {pid} kopiert"
+    },
+    "contextMenu": {
+      "inspect": "Prozess untersuchen",
+      "viewConnections": "Verbindungen & Ports anzeigen",
+      "copyPid": "PID kopieren ({pid})"
+    },
+    "inspector": {
+      "toggle": "Inspektor ein- oder ausblenden",
+      "machineTitle": "System & Status",
+      "copySpecs": "Hardware-Übersicht kopieren",
+      "specsCopied": "Hardware-Übersicht kopiert",
+      "tipsTitle": "Kurztipps",
+      "tipsBody": "Klicken Sie auf einen Prozess für Live-Kurven; klicken Sie auf die Übersicht oder Hardware-Karten für die Leistungsansicht.",
+      "processor": "Prozessor",
+      "thermalAndFans": "Sensoren & Lüfter",
+      "backToMachine": "Zurück zur Systemübersicht",
+      "kindApp": "macOS-App",
+      "memberCount": "{count} Prozess | {count} Prozesse",
+      "cpuTrend": "CPU-Verlauf (letzte 40 s)",
+      "memTrend": "Physischer Speicher (phys_footprint)",
+      "activityScale": "Aktivitätsanzeige-Skala",
+      "diskIo": "Festplatte Lesen / Schreiben",
+      "connections": "Aktive Ports / Sockets",
+      "connectionCountLink": "{count} Verbindung → | {count} Verbindungen →",
+      "bundleId": "Bundle-ID",
+      "startedAt": "Gestartet",
+      "executablePath": "Programmdateipfad",
+      "revealInFinder": "Im Finder zeigen",
+      "cannotQuitSelf": "Kann sich nicht selbst beenden",
+      "guiAppsOnly": "Nur GUI-Apps"
+    },
+    "perf": {
+      "cpuViewMode": "CPU-Ansicht",
+      "cpuOverview": "Übersicht",
+      "cpuCoresPe": "Pro Kern ({p}P + {e}E)",
+      "cpuPerCore": "Pro Kern",
+      "pCoreLegend": "{count} Performance-Kern | {count} Performance-Kerne",
+      "eCoreLegend": "{count} Effizienz-Kern | {count} Effizienz-Kerne",
+      "utilization": "Auslastung %",
+      "totalUsage": "Gesamtauslastung",
+      "systemKernel": "System / Kernel",
+      "userSystem": "Benutzer / System",
+      "hottestTemp": "Höchste Temperaturzone",
+      "gpuUsage": "GPU-Auslastung",
+      "memoryUsage": "Speichernutzung",
+      "memoryBreakdown": "macOS-Speicherzusammensetzung",
+      "throughput": "Live-Durchsatz",
+      "batteryCurve": "Akkustand",
+      "thermalCurve": "Höchster Sensor & Lüfterlast",
+      "fanLoadPct": "Lüfterlast %",
+      "fanManualActive": "Manuelle Lüftersteuerung",
+      "secondsAgo": "vor {count} s",
+      "viewConnections": "{count} Verbindung & Port anzeigen → | {count} Verbindungen & Ports anzeigen →"
+    },
+    "history": {
+      "recordingBadge": "Live-Aufzeichnung",
+      "modeLabel": "Verlaufsmodus",
+      "modeMoment": "Zeitpunkt",
+      "modeRange": "Bereich",
+      "rightAxisPrefix": "Rechte Achse",
+      "overlayTemp": "CPU-Temp {value}",
+      "overlayFan": "Lüfter {value}",
+      "overlayOff": "Aus",
+      "jumpPeak": "Zum Spitzenwert",
+      "liveNow": "Jetzt (Live)",
+      "clickToPin": "Klicken zum Fixieren",
+      "range5m": "5 Min.",
+      "range15m": "15 Min.",
+      "range1h": "1 Std.",
+      "minimapHint": "Klicken Sie in die Übersicht zum Springen",
+      "liveTag": "Live",
+      "rewindTag": "Rückblick",
+      "momentTopProcs": "Aktivste Prozesse zu diesem Zeitpunkt",
+      "rangeTopProcs": "Aktivste Prozesse im Bereich",
+      "localHint": "Klicken Sie auf die Kurve, um die aktivsten Prozesse jenes Zeitpunkts anzuzeigen (nur im Arbeitsspeicher)",
+      "noProcessSnapshot": "Kein Prozess-Schnappschuss für diesen Zeitpunkt"
+    },
+    "connections": {
+      "firewallRules": "Firewall-Regeln",
+      "filterState": "Nach Status filtern",
+      "filterProto": "Nach Protokoll filtern",
+      "stateAll": "Alle Status",
+      "stateListen": "Lauschend",
+      "stateEstablished": "Verbunden",
+      "protoAll": "Alle Protokolle",
+      "portSearchHint": "Nach Portnummer suchen (z. B. 5173, 8080, 5432)",
+      "colProcess": "Prozess",
+      "colProto": "Protokoll",
+      "colLocalAddr": "Lokale Adresse",
+      "colLocalPort": "Lokaler Port",
+      "colRemoteAddr": "Entfernte Adresse",
+      "colRemotePort": "Entfernter Port",
+      "colState": "Status",
+      "udpEndpoint": "UDP-Endpunkt",
+      "states": {
+        "listen": "Lauschend",
+        "established": "Verbunden",
+        "time_wait": "Wartet auf Ende",
+        "close_wait": "Schließen wartend",
+        "other": "Sonstige"
+      },
+      "summary": "{listen} lauschend · {established} verbunden · {udp} UDP",
+      "doubleClickHint": "Doppelklicken Sie auf eine Zeile für Prozessdetails",
+      "empty": "Keine passenden Verbindungen oder Ports"
+    },
+    "statusBar": {
+      "processes": "{count} Prozess | {count} Prozesse",
+      "cpuAttribution": "CPU-Zuordnung",
+      "cpuAttributionSummary": "Gelistet {listed} · Kernel/Sonst. {other}",
+      "breakdownListed": "Gelistete aktive Apps & Prozesse",
+      "hottest": "Max {temp}",
+      "fan": "Lüfter {rpm} ({mode})",
+      "localOnly": "Nur lokal im Speicher · kein Upload",
+      "refreshEvery": "Alle {count} s",
+      "pause": "Live-Aktualisierung pausieren",
+      "resume": "Live-Aktualisierung fortsetzen"
+    },
     "modules": {
       "cpu": "CPU",
       "gpu": "GPU",
@@ -2347,7 +2492,11 @@
     },
     "popover": {
       "open": "In OpenNavo ansehen",
-      "settings": "Menüleisteneinstellungen"
+      "settings": "Menüleisteneinstellungen",
+      "modeLabel": "Popover-Ansicht",
+      "modeDetail": "Detail",
+      "modeOverview": "2×2 Übersicht",
+      "topBusy": "Höchste Last"
     },
     "rail": {
       "menuBar": "Menüleiste",
@@ -3323,6 +3472,7 @@
     "remote": "Remote / verteiltes Team",
     "contact": "Kontakt-E-Mail",
     "contactHint": "Wir nutzen sie nur für Rückfragen während der Prüfung.",
+    "contactPlaceholder": "you{'@'}example.com",
     "submit": "Zur Prüfung einreichen",
     "submitting": "Wird eingereicht…",
     "successTitle": "Zur Prüfung eingereicht",
@@ -3386,7 +3536,6 @@
     "kindClaim": "Beanspruchung",
     "kindLocation": "Standort",
     "claimHint": "Wähle deine App und sag uns, was aktualisiert werden soll. Jede Änderung wird vor der Veröffentlichung redaktionell geprüft.",
-    "proofPlaceholder": "Domain, Repository oder Hinweis (optional)",
-    "contactPlaceholder": "you{'@'}example.com"
+    "proofPlaceholder": "Domain, Repository oder Hinweis (optional)"
   }
 }

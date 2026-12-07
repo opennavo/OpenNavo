@@ -11,6 +11,9 @@
 #include <dlfcn.h>
 #include <sys/mount.h>
 #include <math.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
+#include <arpa/inet.h>
 
 // WebKit/AppKit may wrap TaoWindow in an NSKVONotifying subclass. Keep its isa,
 // observer bookkeeping, delegate and WebView intact; never replace its class.
@@ -320,4 +323,68 @@ char *on_monitor_format(const char *locale,double value,uint32_t kind) {
         else out=[[f stringFromNumber:@(value)] stringByAppendingString:@"\u00a0°C"];
         return out?strdup(out.UTF8String):NULL;
     }
+}
+
+typedef struct {
+    int32_t protocol;    // 0 = TCP, 1 = UDP
+    int32_t ipv6;        // 0 = IPv4, 1 = IPv6
+    int32_t tcp_state;   // TSI_S_* for TCP, -1 for UDP
+    uint16_t local_port;
+    uint16_t remote_port;
+    char local_addr[INET6_ADDRSTRLEN];
+    char remote_addr[INET6_ADDRSTRLEN];
+} OnSocketInfo;
+_Static_assert(sizeof(OnSocketInfo) == 108, "OnSocketInfo ABI layout mismatch");
+
+int on_monitor_socket_info(int32_t pid, int32_t fd, OnSocketInfo *out) {
+    if (!out) return 0;
+    struct socket_fdinfo si;
+    memset(&si, 0, sizeof(si));
+    int n = proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si));
+    if (n != (int)sizeof(si)) return 0;
+    int family = si.psi.soi_family;
+    if (family != AF_INET && family != AF_INET6) return 0;
+    const struct in_sockinfo *ini = NULL;
+    int proto = -1;
+    int tcp_state = -1;
+    if (si.psi.soi_kind == SOCKINFO_TCP) {
+        proto = 0;
+        tcp_state = si.psi.soi_proto.pri_tcp.tcpsi_state;
+        ini = &si.psi.soi_proto.pri_tcp.tcpsi_ini;
+    } else if (si.psi.soi_kind == SOCKINFO_IN && si.psi.soi_protocol == IPPROTO_UDP) {
+        proto = 1;
+        ini = &si.psi.soi_proto.pri_in;
+    } else if (si.psi.soi_kind == SOCKINFO_IN && si.psi.soi_protocol == IPPROTO_TCP) {
+        proto = 0;
+        ini = &si.psi.soi_proto.pri_in;
+    } else {
+        return 0;
+    }
+    uint16_t lport = ntohs((uint16_t)ini->insi_lport);
+    uint16_t rport = ntohs((uint16_t)ini->insi_fport);
+    if (lport == 0 && rport == 0) return 0;
+    // A closed TCP PCB or a torn-down socket (no address-family flag) is a stale descriptor, not a live connection.
+    if (si.psi.soi_kind == SOCKINFO_TCP && tcp_state == TSI_S_CLOSED) return 0;
+    if (ini->insi_vflag == 0) return 0;
+    // Only INI_IPV4 without INI_IPV6 is a real IPv4 socket. A dual-stack AF_INET6 listener carries both flags
+    // (0x3) and is reported as IPv6 `::`, matching what lsof shows; INI_IPV4 alone (0x1) carries an IPv4-mapped peer.
+    int is_ipv4 = (family == AF_INET) || ((ini->insi_vflag & (INI_IPV4 | INI_IPV6)) == INI_IPV4);
+    memset(out, 0, sizeof(*out));
+    out->protocol = proto;
+    out->ipv6 = is_ipv4 ? 0 : 1;
+    out->tcp_state = tcp_state;
+    out->local_port = lport;
+    out->remote_port = rport;
+    if (!is_ipv4) {
+        inet_ntop(AF_INET6, &ini->insi_laddr.ina_6, out->local_addr, sizeof(out->local_addr));
+        if (rport > 0 && !IN6_IS_ADDR_UNSPECIFIED(&ini->insi_faddr.ina_6)) {
+            inet_ntop(AF_INET6, &ini->insi_faddr.ina_6, out->remote_addr, sizeof(out->remote_addr));
+        }
+    } else {
+        inet_ntop(AF_INET, &ini->insi_laddr.ina_46.i46a_addr4, out->local_addr, sizeof(out->local_addr));
+        if (rport > 0 && ini->insi_faddr.ina_46.i46a_addr4.s_addr != 0) {
+            inet_ntop(AF_INET, &ini->insi_faddr.ina_46.i46a_addr4, out->remote_addr, sizeof(out->remote_addr));
+        }
+    }
+    return 1;
 }
