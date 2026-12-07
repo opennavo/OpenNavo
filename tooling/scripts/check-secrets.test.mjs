@@ -128,6 +128,42 @@ test('forbidden environment files fail even without a recognizable credential', 
   result(f.scan('--worktree'), 1);
 });
 
+test('forbidden key/profile/credential files and internal gitignored paths fail even if force-staged', t => {
+  const forbidden = [
+    'cert.p12',
+    'AuthKey.p8',
+    'private.pem',
+    'signing.key',
+    'dev.mobileprovision',
+    'config/gsc-service-account.json',
+    'bing-webmaster.json',
+    'AGENTS.md',
+    'CLAUDE.md',
+    '.codex/state.json',
+    'proposal/draft.md',
+    'docs/design/internal-plan.md',
+    'docs/internal-notes.md',
+    'docs/security/private-report.md'
+  ];
+  const f = fixture(t);
+  for (const path of forbidden) f.put(path, 'placeholder\n');
+  f.stage();
+  for (const mode of ['--staged', '--worktree']) {
+    const scan = f.scan(mode);
+    assert.equal(scan.status, 1, `expected forbidden files to fail ${mode}`);
+    for (const path of forbidden) {
+      assert.ok(scan.stderr.includes(path), `expected ${mode} stderr to report ${path}`);
+    }
+  }
+  const allowed = fixture(t);
+  allowed.put('docs/design/logo/README.md', '# Logo\n');
+  allowed.put('docs/security/DEPENDENCY_SECURITY.md', '# Security\n');
+  allowed.put('docs/legal/THIRD_PARTY.md', '# Notices\n');
+  allowed.stage();
+  result(allowed.scan('--staged'), 0);
+  result(allowed.scan('--worktree'), 0);
+});
+
 test('history detects a committed secret after removal from the current tree', t => {
   const f = fixture(t);
   f.put('fixture.txt', `token=${token}\n`);

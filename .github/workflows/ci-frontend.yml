@@ -70,6 +70,7 @@ jobs:
       # brand block, and Traditional Chinese derived with the Go converter (hence setup-go).
       - run: node tooling/scripts/check-interface-i18n.mjs
       - run: node tooling/scripts/check-hardcoded-i18n.mjs
+      - run: node apps/desktop/scripts/release-notes.mjs --check-all
       - run: node tooling/scripts/sync-brand-readme.mjs --check
       - run: node tooling/scripts/derive-traditional.mjs --check
       - run: pnpm --filter "@opennavo/*" --if-present run lint

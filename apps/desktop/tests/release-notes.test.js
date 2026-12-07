@@ -3,7 +3,12 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { loadReleaseNotes, RELEASE_NOTE_LOCALES, validateNotes } from '../scripts/release-notes.mjs';
+import {
+  checkAllReleaseNotes,
+  loadReleaseNotes,
+  RELEASE_NOTE_LOCALES,
+  validateNotes
+} from '../scripts/release-notes.mjs';
 import { releaseBody, TARGETS } from '../scripts/release-lib.mjs';
 
 // Deriving zh-Hant runs `go run ./cmd/derive-traditional`; a cold Go build cache on CI
@@ -109,4 +114,40 @@ it('registers Markdown files through the CLI without executing their contents', 
     await new Promise(resolve => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe('Repository-wide release notes gate (--check-all)', () => {
+  it('validates all committed release notes without mutating files', () => {
+    const versions = checkAllReleaseNotes(new URL('../release-notes', import.meta.url).pathname);
+    expect(versions.length).toBeGreaterThan(20);
+    expect(versions).toContain('0.1.41');
+  });
+
+  it('rejects missing locales, unexpected files, and Chinese text in en-US for versions > 0.1.16', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'opennavo-notes-all-'));
+    try {
+      mkdirSync(join(dir, '0.1.16'));
+      for (const locale of ['en-US', 'zh-CN', 'ja-JP', 'es-ES', 'pt-BR', 'ru-RU']) {
+        writeFileSync(join(dir, '0.1.16', `${locale}.md`), '- Legacy fix.');
+      }
+      mkdirSync(join(dir, '0.1.17'));
+      for (const locale of RELEASE_NOTE_LOCALES) {
+        writeFileSync(join(dir, '0.1.17', `${locale}.md`), '- Modern fix.');
+      }
+      expect(checkAllReleaseNotes(dir)).toEqual(['0.1.16', '0.1.17']);
+
+      rmSync(join(dir, '0.1.17', 'it-IT.md'));
+      expect(() => checkAllReleaseNotes(dir)).toThrow(/missing=it-IT\.md/);
+      writeFileSync(join(dir, '0.1.17', 'it-IT.md'), '- Modern fix.');
+
+      writeFileSync(join(dir, '0.1.17', 'en-US.md'), '- 修复了问题');
+      expect(() => checkAllReleaseNotes(dir)).toThrow(/Chinese text/);
+      writeFileSync(join(dir, '0.1.17', 'en-US.md'), '- Modern fix.');
+
+      writeFileSync(join(dir, '0.1.17', 'ko-KR.md'), '- Unexpected locale.');
+      expect(() => checkAllReleaseNotes(dir)).toThrow(/extra=ko-KR\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

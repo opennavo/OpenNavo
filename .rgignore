@@ -1,0 +1,14 @@
+# Build outputs, vendored dependencies, generated schemas, and local archives.
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/resources/third-party/licenses/
+apps/mcp/.venv/
+docs/design/
+!docs/design/logo/
+docs/legal/third-party/licenses/
+node_modules/
+dist/
+.nuxt/
+.output/
+.codex/
+.zcode/

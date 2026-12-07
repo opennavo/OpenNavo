@@ -58,6 +58,7 @@ export function runTask(task) {
       run('node', ['--test', 'tooling/scripts/traditional-markdown.test.mjs']);
       run('node', ['tooling/scripts/check-interface-i18n.mjs']);
       run('node', ['tooling/scripts/check-hardcoded-i18n.mjs']);
+      run('node', ['apps/desktop/scripts/release-notes.mjs', '--check-all']);
       run('node', ['tooling/scripts/sync-brand-readme.mjs', '--check']);
       run('pnpm', ['run', 'format:check']);
       run('pnpm', [...workspace, 'lint']);
