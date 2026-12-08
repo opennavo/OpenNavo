@@ -28,7 +28,7 @@ function syncIndeterminate() {
   if (input.value) input.value.indeterminate = Boolean(props.indeterminate) && !props.modelValue && !props.locked;
 }
 onMounted(syncIndeterminate);
-watch(() => [props.indeterminate, props.modelValue, props.locked], syncIndeterminate);
+watch([() => props.indeterminate, () => props.modelValue, () => props.locked], syncIndeterminate);
 
 const checked = computed(() => props.modelValue || props.locked);
 const mixed = computed(() => Boolean(props.indeterminate) && !checked.value);

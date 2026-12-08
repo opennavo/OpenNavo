@@ -55,27 +55,39 @@ fn prune_nested(entry: &super::Entry, ids: &[String]) -> Vec<String> {
         .iter()
         .filter_map(|id| entry.items.get(id).map(|item| (item, id)))
         .collect();
-    let mut kept = Vec::with_capacity(selected.len());
-    for (item, id) in &selected {
-        let path = item.item.path.as_str();
-        if item.item.kind == CleanupItemKind::Command || path.is_empty() {
-            kept.push((*id).clone());
-            continue;
-        }
-        // Look at the whole selection, not only what came before: `[leaf, parent]` must drop the leaf too. The
-        // caller's order is kept because removal order is observable (the abort test relies on it).
-        let nested = selected.iter().any(|(parent, other)| {
-            other != id
-                && parent.item.kind != CleanupItemKind::Command
-                && !parent.item.path.is_empty()
-                && path != parent.item.path
-                && Path::new(path).starts_with(&parent.item.path)
-        });
-        if !nested {
-            kept.push((*id).clone());
+    if selected.len() <= 1 {
+        return selected.into_iter().map(|(_, id)| (*id).clone()).collect();
+    }
+    let mut keep = vec![true; selected.len()];
+    // Look at the whole selection, not only what came before: `[leaf, parent]` must drop the leaf too. The
+    // caller's order is kept because removal order is observable (the abort test relies on it).
+    let mut by_path: Vec<(&Path, usize)> = selected
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (item, _))| {
+            (item.item.kind != CleanupItemKind::Command && !item.item.path.is_empty())
+                .then_some((Path::new(item.item.path.as_str()), idx))
+        })
+        .collect();
+    by_path.sort_by(|a, b| a.0.cmp(b.0));
+    let mut active_ancestor: Option<&Path> = None;
+    for (path, idx) in by_path {
+        match active_ancestor {
+            Some(anc) if path == anc => {}
+            Some(anc) if path.starts_with(anc) => {
+                keep[idx] = false;
+            }
+            _ => {
+                active_ancestor = Some(path);
+            }
         }
     }
-    kept
+    selected
+        .into_iter()
+        .enumerate()
+        .filter(|&(idx, _)| keep[idx])
+        .map(|(_, (_, id))| (*id).clone())
+        .collect()
 }
 
 pub async fn run(
@@ -148,13 +160,10 @@ pub async fn run(
             break;
         }
         // Each item may free its own limit, and never more than what is left of the run's limit.
-        let budget = {
-            let item = entry.items.get(id).ok_or_else(super::cached_error)?;
-            item_limit(item.item.size_bytes.unwrap_or(0))
-                .min(total_limit(shown_total).saturating_sub(outcome.freed_bytes))
-        };
-        let item = entry.items.get(id).ok_or_else(super::cached_error)?.clone();
-        report.start(&item);
+        let item = entry.items.get(id).ok_or_else(super::cached_error)?;
+        let budget = item_limit(item.item.size_bytes.unwrap_or(0))
+            .min(total_limit(shown_total).saturating_sub(outcome.freed_bytes));
+        report.start(item);
         let meter = Arc::new(tree::Meter::default());
         let work = async {
             if item.item.kind == CleanupItemKind::Command
@@ -163,19 +172,31 @@ pub async fn run(
                 let engine = engine.clone();
                 let log_path = task.log_path.clone().ok_or_else(super::cached_error)?;
                 let flag = flag.clone();
-                let item = item.clone();
-                crate::blocking(move || engine.docker(Path::new(&log_path), &item, flag)).await
+                let entry = entry.clone();
+                let item_id = id.clone();
+                crate::blocking(move || {
+                    engine.docker(Path::new(&log_path), &entry.items[&item_id], flag)
+                })
+                .await
             } else if item.item.kind == CleanupItemKind::Command {
-                run_brew(&queue, task, &engine, &item, flag.clone(), &activities).await
+                run_brew(&queue, task, &engine, item, flag.clone(), &activities).await
             } else {
                 let engine = engine.clone();
                 let task_id = task.id.clone();
                 let flag = flag.clone();
-                let item = item.clone();
+                let entry = entry.clone();
+                let item_id = id.clone();
                 let activities = activities.clone();
                 let meter = meter.clone();
                 crate::blocking(move || {
-                    engine.act(&task_id, &item, &flag, &activities, &meter, budget)
+                    engine.act(
+                        &task_id,
+                        &entry.items[&item_id],
+                        &flag,
+                        &activities,
+                        &meter,
+                        budget,
+                    )
                 })
                 .await
             }
@@ -192,7 +213,7 @@ pub async fn run(
                 removed.push(id.clone());
                 report.line(format!(
                     "deleted {} ({bytes} bytes, {held} held open by a running process; shown {} bytes)",
-                    display(&item),
+                    display(item),
                     item.item.size_bytes.unwrap_or(0)
                 ));
             }
@@ -202,7 +223,7 @@ pub async fn run(
                 removed.push(id.clone());
                 report.line(format!(
                     "deleted {} ({bytes} bytes, shown {} bytes)",
-                    display(&item),
+                    display(item),
                     item.item.size_bytes.unwrap_or(0)
                 ));
             }
@@ -213,9 +234,9 @@ pub async fn run(
                 outcome.trashed += 1;
                 outcome.restorable = true;
                 removed.push(id.clone());
-                report.line(format!("trashed {} ({bytes} bytes)", display(&item)));
+                report.line(format!("trashed {} ({bytes} bytes)", display(item)));
             }
-            Ok(Act::Skipped(reason)) => skip(&mut report, &mut outcome, &item, reason),
+            Ok(Act::Skipped(reason)) => skip(&mut report, &mut outcome, item, reason),
             Err(error) => {
                 // A removal that stops part-way has already unlinked files: they are counted in the outcome, the log
                 // and the result page like any other freed byte, so an aborted run reports what was really removed
@@ -225,7 +246,7 @@ pub async fn run(
                     outcome.freed_bytes = outcome.freed_bytes.saturating_add(freed);
                     report.line(format!(
                         "freed {freed} bytes before {} stopped ({})",
-                        display(&item),
+                        display(item),
                         error.code
                     ));
                 }
@@ -235,7 +256,7 @@ pub async fn run(
                 if error.code == "E_CLEANUP_OVERSIZE" {
                     report.line(format!(
                         "abort: {} reached its limit of {budget} bytes (shown {} bytes, freed {freed} bytes); cleanup stopped",
-                        display(&item),
+                        display(item),
                         item.item.size_bytes.unwrap_or(0)
                     ));
                     abort = Some(error.clone());
@@ -250,7 +271,7 @@ pub async fn run(
                     "E_APP_RUNNING" | "E_CANCELED" => SkippedItemReason::InUse,
                     _ => SkippedItemReason::Permission,
                 };
-                skip(&mut report, &mut outcome, &item, reason);
+                skip(&mut report, &mut outcome, item, reason);
             }
         }
         report.done();
@@ -1216,6 +1237,7 @@ impl Engine {
             .collect();
         let mut reports = self.reports.lock().map_err(poison)?;
         for entry in reports.values_mut() {
+            let entry = Arc::make_mut(entry);
             entry.items.retain(|_, item| {
                 !removed.iter().any(|old| {
                     if old.item.kind == CleanupItemKind::Command {

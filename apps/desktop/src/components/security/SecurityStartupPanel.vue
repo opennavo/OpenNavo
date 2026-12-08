@@ -87,7 +87,8 @@ watch(
   { immediate: true }
 );
 // Names sort as on Installed: in the interface language.
-const grouped = computed(() => startupApps(snapshot.value?.items ?? [], new Intl.Collator(appLocale.value)));
+const collator = computed(() => new Intl.Collator(appLocale.value));
+const grouped = computed(() => startupApps(snapshot.value?.items ?? [], collator.value));
 const selected = computed(() => snapshot.value?.items.find(item => item.id === selectedId.value) ?? null);
 const missing = computed(() =>
   (snapshot.value?.missing ?? [])

@@ -378,28 +378,21 @@ pub fn get_brew_cask(
     };
     crate::brew::args::validate_tap(tap)?;
     database.with(|connection| {
-        let data: Option<String> = connection.query_row(
+        let mut stmt = connection.prepare_cached(
             "SELECT data FROM catalog_items WHERE kind='cask' AND json_extract(data,'$.brewToken')=?1 AND json_extract(data,'$.tap')=?2",
-            params![token, tap], |row| row.get(0),
-        ).optional()?;
-        data.map(|data| serde_json::from_str(&data).map_err(AppError::from)).transpose()
+        )?;
+        let data: Option<String> = stmt
+            .query_row(params![token, tap], |row| row.get(0))
+            .optional()?;
+        data.map(|data| serde_json::from_str(&data).map_err(AppError::from))
+            .transpose()
     })
 }
-fn descendants(
-    connection: &rusqlite::Connection,
-    category: Option<&str>,
-) -> Result<Option<HashSet<String>>, AppError> {
-    let Some(slug) = category else {
-        return Ok(None);
-    };
-    if slug.len() > 128 {
-        return Err(AppError::new("E_INVALID_ARG", "category"));
-    }
-    let categories = load_categories(connection)?;
+fn descendants_from(categories: &[SnapshotCategory], slug: &str) -> HashSet<String> {
     let mut slugs = HashSet::from([slug.to_owned()]);
     loop {
         let before = slugs.len();
-        for category in &categories {
+        for category in categories {
             if category
                 .parent
                 .as_ref()
@@ -412,10 +405,24 @@ fn descendants(
             break;
         }
     }
-    Ok(Some(slugs))
+    slugs
+}
+fn descendants(
+    connection: &rusqlite::Connection,
+    category: Option<&str>,
+) -> Result<Option<HashSet<String>>, AppError> {
+    let Some(slug) = category else {
+        return Ok(None);
+    };
+    if slug.len() > 128 {
+        return Err(AppError::new("E_INVALID_ARG", "category"));
+    }
+    let categories = load_categories(connection)?;
+    Ok(Some(descendants_from(&categories, slug)))
 }
 fn load_categories(connection: &rusqlite::Connection) -> Result<Vec<SnapshotCategory>, AppError> {
-    let mut statement = connection.prepare("SELECT data FROM categories ORDER BY sort,slug")?;
+    let mut statement =
+        connection.prepare_cached("SELECT data FROM categories ORDER BY sort,slug")?;
     statement
         .query_map([], |r| r.get::<_, String>(0))?
         .map(|s| Ok(serde_json::from_str(&s?)?))
@@ -424,41 +431,50 @@ fn load_categories(connection: &rusqlite::Connection) -> Result<Vec<SnapshotCate
 pub fn categories(database: &Database, locale: Locale) -> Result<Vec<CategoryItem>, AppError> {
     database.with(|connection| {
         let categories = load_categories(connection)?;
-        let mut direct: HashMap<String, HashSet<(Kind, String)>> = HashMap::new();
-        let mut statement =
-            connection.prepare("SELECT kind,token,data FROM catalog_items WHERE hidden=0")?;
-        for row in statement.query_map([], |r| r.get::<_, String>(2))? {
-            let item: CatalogItem = serde_json::from_str(&row?)?;
-            for slug in &item.categories {
-                direct
-                    .entry(slug.clone())
-                    .or_default()
-                    .insert((item.kind, item.token.clone()));
-            }
+        let mut direct: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+        let mut statement = connection.prepare_cached(
+            "SELECT p.kind, p.token, j.value FROM catalog_items p, json_each(p.data, '$.categories') j WHERE p.hidden=0",
+        )?;
+        for row in statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (kind, token, slug) = row?;
+            direct.entry(slug).or_default().insert((kind, token));
         }
-        let mut result = Vec::new();
-        for category in categories {
-            let children = descendants(connection, Some(&category.slug))?.unwrap_or_default();
-            let mut identities = HashSet::new();
-            for child in children {
-                if let Some(items) = direct.get(&child) {
-                    identities.extend(items.iter().cloned());
+        let mut result = Vec::with_capacity(categories.len());
+        for category in &categories {
+            let children = descendants_from(&categories, &category.slug);
+            let count = if children.len() == 1 {
+                direct.get(&category.slug).map_or(0, HashSet::len)
+            } else {
+                let mut identities: HashSet<(&str, &str)> = HashSet::new();
+                for child in &children {
+                    if let Some(items) = direct.get(child) {
+                        for (k, t) in items {
+                            identities.insert((k.as_str(), t.as_str()));
+                        }
+                    }
                 }
-            }
+                identities.len()
+            };
             let name = category
                 .name
                 .fallback(locale, category.source_locale)
                 .cloned()
                 .unwrap_or_else(|| category.slug.clone());
             result.push(CategoryItem {
-                slug: category.slug,
-                parent: category.parent,
+                slug: category.slug.clone(),
+                parent: category.parent.clone(),
                 name,
-                icon: category.icon,
+                icon: category.icon.clone(),
                 applies_to: category.applies_to,
                 hidden_by_default: category.hidden_by_default,
                 sort: category.sort,
-                package_count: identities.len() as u32,
+                package_count: count as u32,
             });
         }
         Ok(result)
@@ -475,20 +491,120 @@ pub fn list_locale(
     if query.limit > 200 {
         return Err(AppError::new("E_INVALID_ARG", "list_limit"));
     }
-    database.with(|connection|{
-        let children=descendants(connection,query.category.as_deref())?;
-        let order=match query.sort{ListSort::Popular=>"popularity DESC",ListSort::Updated=>"version_changed_at DESC",ListSort::Name=>"lower(name)",ListSort::Installs30d=>"coalesce(on_request_30d,installs_30d) DESC NULLS LAST",ListSort::Installs90d=>"coalesce(on_request_90d,installs_90d) DESC NULLS LAST",ListSort::Installs365d=>"coalesce(on_request_365d,installs_365d) DESC NULLS LAST"};
-        let sql=format!("SELECT data FROM catalog_items WHERE hidden=0 AND (?1 IS NULL OR kind=?1 OR (?5 AND ?1='cask' AND kind='link')) AND (?2 OR disabled=0) AND (?3 OR is_font=0) AND (?4 OR is_library=0) ORDER BY {order},kind,token");
-        let mut statement=connection.prepare(&sql)?;let mut items=Vec::new();
-        for row in statement.query_map(params![query.kind.map(Kind::as_str),query.include_disabled,query.include_fonts,query.include_libraries,query.include_links],|r|r.get::<_,String>(0))?{
-            let item:CatalogItem=serde_json::from_str(&row?)?;
-            if children.as_ref().is_none_or(|children|item.categories.iter().any(|c|children.contains(c))){items.push(item);}
+    database.with(|connection| {
+        let children = descendants(connection, query.category.as_deref())?;
+        let order = match query.sort {
+            ListSort::Popular => "popularity DESC",
+            ListSort::Updated => "version_changed_at DESC",
+            ListSort::Name => "lower(name)",
+            ListSort::Installs30d => "coalesce(on_request_30d,installs_30d) DESC NULLS LAST",
+            ListSort::Installs90d => "coalesce(on_request_90d,installs_90d) DESC NULLS LAST",
+            ListSort::Installs365d => "coalesce(on_request_365d,installs_365d) DESC NULLS LAST",
+        };
+        if query.sort != ListSort::Name {
+            let mut where_sql = String::from(
+                "hidden=0 AND (?1 IS NULL OR kind=?1 OR (?5 AND ?1='cask' AND kind='link')) AND (?2 OR disabled=0) AND (?3 OR is_font=0) AND (?4 OR is_library=0)",
+            );
+            let mut bind_values: Vec<rusqlite::types::Value> = vec![
+                query
+                    .kind
+                    .map(|k| rusqlite::types::Value::Text(k.as_str().to_owned()))
+                    .unwrap_or(rusqlite::types::Value::Null),
+                query.include_disabled.into(),
+                query.include_fonts.into(),
+                query.include_libraries.into(),
+                query.include_links.into(),
+            ];
+            if let Some(children) = &children {
+                if children.is_empty() {
+                    return Ok(Page {
+                        total: 0,
+                        items: Vec::new(),
+                    });
+                }
+                let start_idx = bind_values.len() + 1;
+                let marks = (0..children.len())
+                    .map(|i| format!("?{}", start_idx + i))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                where_sql.push_str(&format!(
+                    " AND EXISTS(SELECT 1 FROM json_each(catalog_items.data, '$.categories') j WHERE j.value IN ({marks}))"
+                ));
+                for slug in children {
+                    bind_values.push(slug.clone().into());
+                }
+            }
+            let count_sql = format!("SELECT COUNT(*) FROM catalog_items WHERE {where_sql}");
+            let total: u32 = connection.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_values.iter()),
+                |r| r.get(0),
+            )?;
+            if total == 0 || query.limit == 0 {
+                return Ok(Page {
+                    total,
+                    items: Vec::new(),
+                });
+            }
+            let limit_idx = bind_values.len() + 1;
+            let offset_idx = bind_values.len() + 2;
+            let page_sql = format!(
+                "SELECT data FROM catalog_items WHERE {where_sql} ORDER BY {order},kind,token LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            );
+            bind_values.push(i64::from(query.limit).into());
+            bind_values.push(i64::from(query.offset).into());
+            let mut statement = connection.prepare(&page_sql)?;
+            let mut items = Vec::with_capacity(query.limit as usize);
+            for row in statement.query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
+                r.get::<_, String>(0)
+            })? {
+                items.push(serde_json::from_str::<CatalogItem>(&row?)?);
+            }
+            return Ok(Page { total, items });
         }
-        if query.sort==ListSort::Name {items.sort_by(|a,b| {
-            let name=|item:&CatalogItem|item.display_name.fallback(locale,item.source_locale).unwrap_or(&item.name).to_lowercase();
-            name(a).cmp(&name(b)).then_with(||a.kind.as_str().cmp(b.kind.as_str())).then_with(||a.token.cmp(&b.token))
-        });}
-        let total=items.len() as u32;Ok(Page{total,items:items.into_iter().skip(query.offset as usize).take(query.limit as usize).collect()})
+
+        let sql = format!(
+            "SELECT data FROM catalog_items WHERE hidden=0 AND (?1 IS NULL OR kind=?1 OR (?5 AND ?1='cask' AND kind='link')) AND (?2 OR disabled=0) AND (?3 OR is_font=0) AND (?4 OR is_library=0) ORDER BY {order},kind,token"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut items = Vec::new();
+        for row in statement.query_map(
+            params![
+                query.kind.map(Kind::as_str),
+                query.include_disabled,
+                query.include_fonts,
+                query.include_libraries,
+                query.include_links
+            ],
+            |r| r.get::<_, String>(0),
+        )? {
+            let item: CatalogItem = serde_json::from_str(&row?)?;
+            if children
+                .as_ref()
+                .is_none_or(|children| item.categories.iter().any(|c| children.contains(c)))
+            {
+                items.push(item);
+            }
+        }
+        items.sort_by_cached_key(|item| {
+            (
+                item.display_name
+                    .fallback(locale, item.source_locale)
+                    .unwrap_or(&item.name)
+                    .to_lowercase(),
+                item.kind.as_str().to_owned(),
+                item.token.clone(),
+            )
+        });
+        let total = items.len() as u32;
+        Ok(Page {
+            total,
+            items: items
+                .into_iter()
+                .skip(query.offset as usize)
+                .take(query.limit as usize)
+                .collect(),
+        })
     })
 }
 pub fn search(

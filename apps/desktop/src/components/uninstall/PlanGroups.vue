@@ -36,67 +36,86 @@ function toggleOpen(key: GroupKey) {
 }
 
 function state(group: PlanGroup) {
-  const optional = group.items.filter(item => !item.required);
-  const checked = optional.filter(item => store.isChecked(item)).length;
+  let optionalCount = 0;
+  let checkedCount = 0;
+  for (const item of group.items) {
+    if (item.required) continue;
+    optionalCount += 1;
+    if (store.isChecked(item)) checkedCount += 1;
+  }
   return {
-    locked: optional.length === 0,
-    all: optional.length > 0 && checked === optional.length,
-    some: checked > 0 && checked < optional.length
+    locked: optionalCount === 0,
+    all: optionalCount > 0 && checkedCount === optionalCount,
+    some: checkedCount > 0 && checkedCount < optionalCount
   };
 }
 
 function size(group: PlanGroup) {
   const format = (value: number) => formatBytes(value, { locale: appLocale.value });
-  const total = sizeOf(group.items);
-  const chosen = sizeOf(group.items.filter(item => store.isChecked(item)));
+  let total = 0;
+  let chosen = 0;
+  for (const item of group.items) {
+    const b = item.sizeBytes ?? 0;
+    total += b;
+    if (store.isChecked(item)) chosen += b;
+  }
   if (chosen === total) return format(total);
   if (chosen === 0) return t('uninstall.unselected', { size: format(total) });
   return `${format(chosen)} / ${format(total)}`;
 }
+
+const groupViews = computed(() =>
+  groups.value.map(group => ({
+    group,
+    isOpen: !collapsed.value.has(group.key),
+    state: state(group),
+    sizeText: size(group)
+  }))
+);
 </script>
 
 <template>
   <div class="overflow-hidden rounded-panel border border-solid border-line-subtle bg-surface-card">
     <section
-      v-for="(group, index) in groups"
-      :key="group.key"
+      v-for="(gv, index) in groupViews"
+      :key="gv.group.key"
       :class="index > 0 ? 'border-t border-t-solid border-line-subtle' : ''"
     >
       <div class="flex h-40px items-center gap-9px pl-8px pr-12px">
         <button
           type="button"
           class="m-0 flex h-24px w-20px shrink-0 cursor-pointer items-center justify-center rounded-small border-none bg-transparent p-0 text-ink-tertiary outline-none focus-visible:shadow-focus-ring"
-          :aria-expanded="!collapsed.has(group.key)"
-          :aria-label="t(`uninstall.groups.${group.key}`)"
-          @click="toggleOpen(group.key)"
+          :aria-expanded="gv.isOpen"
+          :aria-label="t(`uninstall.groups.${gv.group.key}`)"
+          @click="toggleOpen(gv.group.key)"
         >
           <OnIcon
             name="chevron-down"
             :size="14"
             class="transition-transform duration-fast"
-            :class="collapsed.has(group.key) ? '-rotate-90' : ''"
+            :class="gv.isOpen ? '' : '-rotate-90'"
           />
         </button>
         <OnCheckbox
-          :model-value="state(group).all"
-          :indeterminate="state(group).some"
-          :locked="state(group).locked"
-          :title="state(group).locked ? t('uninstall.required') : undefined"
-          @update:model-value="value => store.setItems(group.items, value)"
+          :model-value="gv.state.all"
+          :indeterminate="gv.state.some"
+          :locked="gv.state.locked"
+          :title="gv.state.locked ? t('uninstall.required') : undefined"
+          @update:model-value="value => store.setItems(gv.group.items, value)"
         >
-          <span class="text-13px font-600 text-ink-primary">{{ t(`uninstall.groups.${group.key}`) }}</span>
+          <span class="text-13px font-600 text-ink-primary">{{ t(`uninstall.groups.${gv.group.key}`) }}</span>
         </OnCheckbox>
         <span class="shrink-0 text-12px text-ink-tertiary">{{
-          t('uninstall.itemCount', { count: group.items.length }, { plural: group.items.length })
+          t('uninstall.itemCount', { count: gv.group.items.length }, { plural: gv.group.items.length })
         }}</span>
         <span class="min-w-0 flex-1 truncate text-11.5px text-ink-disabled">{{
-          group.key === 'app' ? '' : t(`uninstall.groupHints.${group.key}`)
+          gv.group.key === 'app' ? '' : t(`uninstall.groupHints.${gv.group.key}`)
         }}</span>
-        <span class="shrink-0 text-12.5px tabular-nums text-ink-secondary">{{ size(group) }}</span>
+        <span class="shrink-0 text-12.5px tabular-nums text-ink-secondary">{{ gv.sizeText }}</span>
       </div>
-      <div v-if="!collapsed.has(group.key)">
+      <div v-if="gv.isOpen">
         <PlanItemRow
-          v-for="item in group.items"
+          v-for="item in gv.group.items"
           :key="item.id"
           :item="item"
           :checked="store.isChecked(item)"

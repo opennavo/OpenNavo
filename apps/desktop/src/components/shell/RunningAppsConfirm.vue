@@ -3,7 +3,6 @@ import { ref, watch, onBeforeUnmount, onMounted } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { OnAppIcon, OnButton, OnModal } from '@opennavo/ui';
 import { usePackageIdentity } from '@/composables/usePackageIdentity';
-import { events } from '@/ipc/client';
 import { useTasksStore } from '@/stores/tasks';
 import { useUpdatesStore } from '@/stores/updates';
 import { useToasts } from '@/composables/useToasts';
@@ -33,21 +32,11 @@ watch(
 let unlisten: (() => void) | undefined;
 let disposed = false;
 onMounted(async () => {
-  const stop = await events.updatesRequested.listen(event => {
-    // The tray sends each row's routed target; rows keep their source's options. A target the list no longer has
-    // is a Homebrew package (explicit casks always use --greedy).
-    const rows = event.payload.flatMap(target => updates.rowFor(target) ?? []);
-    const rest = event.payload.filter(target => !updates.rowFor(target));
-    const queued = Promise.all([
-      updates.upgrade(rows),
-      rest.length ? tasks.enqueueMany('upgrade', rest, 'manual', { greedy: true }) : []
-    ]);
-    void queued.catch(error => {
-      toasts.push({
-        tone: 'danger',
-        title: t('errors.actionFailed'),
-        description: errorText(error)
-      });
+  const stop = await updates.listenRequested(error => {
+    toasts.push({
+      tone: 'danger',
+      title: t('errors.actionFailed'),
+      description: errorText(error)
     });
   });
   if (disposed) stop();

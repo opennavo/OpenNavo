@@ -143,10 +143,268 @@ pub fn refresh(app: &tauri::AppHandle) {
     });
 }
 
+const TRAY_IDLE_RECLAIM_SECS: u64 = 20;
+
+#[derive(Default)]
+struct TrayPanelState {
+    wanted: bool,
+    ready: bool,
+    shown: bool,
+    generation: u64,
+}
+#[derive(Default)]
+pub(crate) struct TrayPanel(std::sync::Mutex<TrayPanelState>);
+
+pub(crate) fn wants_visible(app: &tauri::AppHandle) -> bool {
+    app.try_state::<TrayPanel>()
+        .is_some_and(|panel| panel.0.lock().is_ok_and(|state| state.wanted))
+        || app
+            .get_webview_window(LABEL)
+            .is_some_and(|window| window.is_visible().unwrap_or(false))
+}
+
+/// Native occlusion notification covers direct frontend hide calls that have no Tauri visibility event.
+pub(crate) fn cancel_if_hidden(app: &tauri::AppHandle) {
+    let shown = app
+        .try_state::<TrayPanel>()
+        .is_some_and(|p| p.0.lock().is_ok_and(|s| s.shown));
+    if shown
+        && app
+            .get_webview_window(LABEL)
+            .is_some_and(|w| !w.is_visible().unwrap_or(false))
+    {
+        hide(app);
+    }
+}
+
 pub(crate) fn hide<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let generation = app.try_state::<TrayPanel>().and_then(|panel| {
+        panel.0.lock().ok().map(|mut state| {
+            state.wanted = false;
+            state.shown = false;
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        })
+    });
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.hide();
+        if let Some(reclaim_gen) = generation {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(TRAY_IDLE_RECLAIM_SECS)).await;
+                if handle.try_state::<TrayPanel>().is_none_or(|p| {
+                    p.0.lock()
+                        .map_or(true, |s| s.wanted || s.generation != reclaim_gen)
+                }) {
+                    return;
+                }
+                let ui = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let should_destroy = ui.try_state::<TrayPanel>().is_some_and(|p| {
+                        p.0.lock().is_ok_and(|mut s| {
+                            if !s.wanted && s.generation == reclaim_gen {
+                                s.ready = false;
+                                s.shown = false;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    });
+                    if should_destroy && let Some(window) = ui.get_webview_window(LABEL) {
+                        let _ = window.destroy();
+                    }
+                });
+            });
+        }
     }
+}
+
+fn present_tray(app: &tauri::AppHandle) {
+    let should_show = app
+        .try_state::<TrayPanel>()
+        .is_some_and(|p| p.0.lock().is_ok_and(|s| s.wanted && s.ready));
+    if !should_show {
+        return;
+    }
+    let Some(window) = app.get_webview_window(LABEL) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    match panel::show(&window) {
+        Ok(()) => {
+            if let Some(panel) = app.try_state::<TrayPanel>()
+                && let Ok(mut s) = panel.0.lock()
+            {
+                s.shown = true;
+            }
+        }
+        Err(error) => {
+            log::warn!("Tray panel failed: {}", error.code);
+            hide(app);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_positioner::{Position, WindowExt};
+        let _ = window.move_window_constrained(Position::TrayBottomCenter);
+        let _ = window.show();
+        let _ = window.set_focus();
+        if let Some(panel) = app.try_state::<TrayPanel>()
+            && let Ok(mut s) = panel.0.lock()
+        {
+            s.shown = true;
+        }
+    }
+}
+
+fn toggle_tray(app: &tauri::AppHandle) {
+    crate::monitor::popover::hide(app);
+    cancel_if_hidden(app);
+    let already_visible = app
+        .get_webview_window(LABEL)
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let want_show = app.try_state::<TrayPanel>().is_some_and(|p| {
+        p.0.lock().is_ok_and(|mut s| {
+            if s.wanted || already_visible {
+                s.wanted = false;
+                s.generation = s.generation.wrapping_add(1);
+                false
+            } else {
+                s.wanted = true;
+                s.generation = s.generation.wrapping_add(1);
+                true
+            }
+        })
+    });
+    if !want_show {
+        hide(app);
+        return;
+    }
+    if app.get_webview_window(LABEL).is_none() {
+        if let Some(panel) = app.try_state::<TrayPanel>()
+            && let Ok(mut s) = panel.0.lock()
+        {
+            s.ready = false;
+        }
+        let loaded_handle = app.clone();
+        let built = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(ROUTE.into()))
+            .inner_size(WIDTH, HEIGHT)
+            .decorations(false)
+            .transparent(true)
+            // Frontend panels draw corners/shadows; native shadows would reveal the transparent window's rectangular bounds.
+            .shadow(false)
+            .always_on_top(true)
+            .visible(false)
+            .focused(false)
+            .accept_first_mouse(true)
+            .resizable(false)
+            .skip_taskbar(true)
+            .on_page_load(move |_, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                    let app = loaded_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        let ui = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if let Some(panel) = ui.try_state::<TrayPanel>()
+                                && let Ok(mut s) = panel.0.lock()
+                            {
+                                s.ready = true;
+                            }
+                            present_tray(&ui);
+                        });
+                    });
+                }
+            })
+            .build();
+        let window = match built {
+            Ok(window) => window,
+            Err(err) => {
+                log::warn!("Tray webview unavailable: {err}");
+                hide(app);
+                return;
+            }
+        };
+        #[cfg(target_os = "macos")]
+        {
+            panel::configure(&window);
+            let handle = app.clone();
+            window.on_window_event(move |event| {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    let ui = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        if let Some(window) = ui.get_webview_window(LABEL)
+                            && window.is_visible().unwrap_or(false)
+                        {
+                            let _ = panel::position_updates(&window);
+                        }
+                    });
+                } else if matches!(event, tauri::WindowEvent::Destroyed)
+                    && let Some(panel) = handle.try_state::<TrayPanel>()
+                    && let Ok(mut s) = panel.0.lock()
+                {
+                    s.ready = false;
+                    s.shown = false;
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let handle = app.clone();
+            window.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Focused(false)) {
+                    hide(&handle);
+                } else if matches!(event, tauri::WindowEvent::Destroyed)
+                    && let Some(panel) = handle.try_state::<TrayPanel>()
+                    && let Ok(mut s) = panel.0.lock()
+                {
+                    s.ready = false;
+                    s.shown = false;
+                }
+            });
+        }
+    }
+    present_tray(app);
+}
+
+pub fn open_main<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    route: &str,
+    targets: Option<Vec<TaskTarget>>,
+) -> Result<(), AppError> {
+    if !matches!(route, "/discover" | "/updates" | "/settings")
+        || (targets.is_some() && route != "/updates")
+    {
+        return Err(AppError::new("E_INVALID_ARG", "tray_open_in_main"));
+    }
+    let router = app
+        .try_state::<Arc<Router>>()
+        .ok_or_else(|| AppError::new("E_UNKNOWN", "deeplink_router"))?
+        .inner()
+        .clone();
+    crate::deeplink::ensure_main_window(app)?;
+    crate::resident::set_activation(app, false);
+    crate::monitor::popover::hide(app);
+    crate::deeplink::show_main_window(app)?;
+    router.deliver(route)?;
+    if let Some(targets) = targets {
+        let ready_app = app.clone();
+        router.when_ready(move || {
+            use tauri_specta::Event;
+            if crate::events::UpdatesRequested(targets)
+                .emit_to(&ready_app, "main")
+                .is_err()
+            {
+                log::warn!("Failed to send tray update request");
+            }
+        });
+    }
+    hide(app);
+    Ok(())
 }
 
 pub(crate) fn navigate(app: &tauri::AppHandle, route: &str) {
@@ -157,49 +415,7 @@ pub(crate) fn navigate(app: &tauri::AppHandle, route: &str) {
     }
 }
 pub fn install(app: &tauri::AppHandle) -> Result<(), AppError> {
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(ROUTE.into()))
-        .inner_size(WIDTH, HEIGHT)
-        .decorations(false)
-        .transparent(true)
-        // Frontend panels draw corners/shadows; native shadows would reveal the transparent window's rectangular bounds.
-        .shadow(false)
-        .always_on_top(true)
-        .visible(false)
-        .focused(false)
-        .accept_first_mouse(true)
-        .resizable(false)
-        .skip_taskbar(true)
-        .build()
-        .map_err(error)?;
-    #[cfg(target_os = "macos")]
-    {
-        panel::configure(&window);
-        let handle = app.clone();
-        window.on_window_event(move |event| {
-            if matches!(
-                event,
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
-            ) {
-                let ui = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    if let Some(window) = ui.get_webview_window(LABEL)
-                        && window.is_visible().unwrap_or(false)
-                    {
-                        let _ = panel::position_updates(&window);
-                    }
-                });
-            }
-        });
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let hidden = window.clone();
-        window.on_window_event(move |event| {
-            if matches!(event, tauri::WindowEvent::Focused(false)) {
-                let _ = hidden.hide();
-            }
-        });
-    }
+    app.manage(TrayPanel::default());
     let settings = app.state::<Arc<DesktopCore>>().current_settings()?;
     let icon = image::load_from_memory(include_bytes!("../icons/trayTemplate@2x.png"))
         .map_err(error)?
@@ -228,25 +444,8 @@ pub fn install(app: &tauri::AppHandle) -> Result<(), AppError> {
                     button_state: MouseButtonState::Up,
                     ..
                 }
-            ) && let Some(window) = app.get_webview_window(LABEL)
-            {
-                // Invalidate delayed monitor shows as well as a visible popover.
-                crate::monitor::popover::hide(app);
-                if window.is_visible().unwrap_or(false) {
-                    hide(app);
-                } else {
-                    #[cfg(target_os = "macos")]
-                    if let Err(error) = panel::show(&window) {
-                        log::warn!("Tray panel failed: {}", error.code);
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        use tauri_plugin_positioner::{Position, WindowExt};
-                        let _ = window.move_window_constrained(Position::TrayBottomCenter);
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
+            ) {
+                toggle_tray(app);
             }
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -262,7 +461,7 @@ pub fn install(app: &tauri::AppHandle) -> Result<(), AppError> {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     if upgrade {
-                        let targets = core
+                        let targets: Vec<_> = core
                             .updates_list()
                             .unwrap_or_default()
                             .into_iter()
@@ -270,12 +469,21 @@ pub fn install(app: &tauri::AppHandle) -> Result<(), AppError> {
                             .filter_map(|i| i.task_target().ok())
                             .collect();
                         crate::deeplink::show_main(&app);
-                        use tauri_specta::Event;
-                        if crate::events::UpdatesRequested(targets)
-                            .emit_to(&app, "main")
-                            .is_err()
-                        {
-                            log::warn!("Failed to send tray update request");
+                        let emit_targets =
+                            move |handle: &tauri::AppHandle, list: Vec<TaskTarget>| {
+                                use tauri_specta::Event;
+                                if crate::events::UpdatesRequested(list)
+                                    .emit_to(handle, "main")
+                                    .is_err()
+                                {
+                                    log::warn!("Failed to send tray update request");
+                                }
+                            };
+                        if let Some(router) = app.try_state::<Arc<Router>>() {
+                            let ready_app = app.clone();
+                            router.when_ready(move || emit_targets(&ready_app, targets));
+                        } else {
+                            emit_targets(&app, targets);
                         }
                     } else if let Err(error) = core
                         .check_update_sources(None, TaskTrigger::Manual, None)

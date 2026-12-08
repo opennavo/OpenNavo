@@ -83,10 +83,22 @@ pub fn install(app: &tauri::AppHandle, core: &Arc<crate::core::DesktopCore>) {
     tauri::async_runtime::spawn(async move {
         while !service.is_stopped() {
             let current = service.clone();
-            if let Err(error) = crate::blocking(move || current.refresh(false)).await {
-                log::debug!("Firewall status unavailable: {}", error.code);
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let delay = match crate::blocking(move || current.refresh(false)).await {
+                Ok(status) => {
+                    if status.availability != FirewallAvailability::Available {
+                        std::time::Duration::from_secs(15)
+                    } else if status.extension == FirewallExtensionState::NotInstalled {
+                        std::time::Duration::from_secs(5)
+                    } else {
+                        std::time::Duration::from_secs(1)
+                    }
+                }
+                Err(error) => {
+                    log::debug!("Firewall status unavailable: {}", error.code);
+                    std::time::Duration::from_secs(5)
+                }
+            };
+            tokio::time::sleep(delay).await;
         }
     });
 }

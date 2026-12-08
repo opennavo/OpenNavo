@@ -368,6 +368,157 @@ func (s *Store) reasonedAlternatives(ctx context.Context, owners []int64) (map[i
 	return counts, nil
 }
 
+type AltAttributeProof struct {
+	Name         string      `json:"name"`
+	BooleanValue bool        `json:"booleanValue"`
+	Evidence     facts.Proof `json:"evidence"`
+}
+
+type AltPriceProof struct {
+	Usage    string      `json:"usage"`
+	Period   string      `json:"period"`
+	Evidence facts.Proof `json:"evidence"`
+}
+
+type AltLegacyPriceProof struct {
+	Type       string    `json:"type"`
+	Period     *string   `json:"period,omitempty"`
+	VerifiedAt time.Time `json:"verifiedAt"`
+}
+
+type AlternativeIntentProof struct {
+	Reasons     []string             `json:"reasons"`
+	Priced      bool                 `json:"priced,omitempty"`
+	Attributes  []AltAttributeProof  `json:"attributes,omitempty"`
+	Prices      []AltPriceProof      `json:"prices,omitempty"`
+	LegacyPrice *AltLegacyPriceProof `json:"legacyPrice,omitempty"`
+}
+
+func (a AlternativeIntentProof) QualifiedAt(now time.Time) bool {
+	known := map[string]bool{}
+	for _, attr := range a.Attributes {
+		if attr.Evidence.At(now).Status == "verified" {
+			known[attr.Name] = attr.BooleanValue
+		}
+	}
+	for _, p := range a.Prices {
+		if p.Evidence.At(now).Status == "verified" {
+			known["free"] = known["free"] || p.Usage == "free"
+			known["one_time_purchase"] = known["one_time_purchase"] || p.Usage == "paid" && p.Period == "one_time"
+			known["subscription"] = known["subscription"] || p.Usage == "subscription"
+		}
+	}
+	if !a.Priced && a.LegacyPrice != nil && !facts.Stale(a.LegacyPrice.VerifiedAt, now) {
+		p := a.LegacyPrice
+		known["free"] = p.Type == "free"
+		known["subscription"] = p.Type == "subscription"
+		known["one_time_purchase"] = p.Type == "paid" && p.Period != nil && *p.Period == "one_time"
+	}
+	return slices.ContainsFunc(a.Reasons, func(reason string) bool { return known[reason] })
+}
+
+// AlternativeIntentProofs loads the raw evidence proofs backing one owner's reasoned alternatives
+// so cached detail responses can re-evaluate intent page expiry at read time without hitting PostgreSQL.
+func (s *Store) AlternativeIntentProofs(ctx context.Context, ownerID int64) ([]AlternativeIntentProof, error) {
+	var relations []struct {
+		AlternativeID    int64
+		Reasons, Version string
+	}
+	visible := linkSQL(domain.WithLinks(ctx, true), publicVisible)
+	if err := s.DB.WithContext(ctx).Raw(`SELECT a.alternative_id,to_jsonb(a.reasons)::text AS reasons,p.version
+ FROM package_alternatives a JOIN packages p ON p.id=a.alternative_id LEFT JOIN package_meta m ON m.package_id=p.id
+ WHERE a.package_id=? AND `+visible+` AND NOT `+PackageDisabledSQL, ownerID).Scan(&relations).Error; err != nil {
+		return nil, err
+	}
+	if len(relations) == 0 {
+		return nil, nil
+	}
+	targets := []int64{}
+	versions := map[int64]string{}
+	for _, relation := range relations {
+		if _, ok := versions[relation.AlternativeID]; !ok {
+			targets = append(targets, relation.AlternativeID)
+		}
+		versions[relation.AlternativeID] = relation.Version
+	}
+	var records []struct {
+		PackageID       int64
+		Kind            string
+		Value, Evidence []byte
+	}
+	if err := s.DB.WithContext(ctx).Raw("SELECT package_id,kind,value,evidence FROM package_fact_records WHERE package_id IN ? AND kind IN ('attribute','price') ORDER BY package_id,kind,key", targets).Scan(&records).Error; err != nil {
+		return nil, err
+	}
+	var prices []struct {
+		PackageID int64
+		Price     []byte
+	}
+	if err := s.DB.WithContext(ctx).Raw("SELECT package_id,price FROM package_facts WHERE package_id IN ? AND price IS NOT NULL", targets).Scan(&prices).Error; err != nil {
+		return nil, err
+	}
+	type targetClaims struct {
+		priced      bool
+		attributes  []AltAttributeProof
+		prices      []AltPriceProof
+		legacyPrice *AltLegacyPriceProof
+	}
+	byTarget := make(map[int64]*targetClaims, len(targets))
+	for _, id := range targets {
+		byTarget[id] = &targetClaims{}
+	}
+	for _, record := range records {
+		claims := byTarget[record.PackageID]
+		if record.Kind == "price" {
+			claims.priced = true
+		}
+		var proof facts.Proof
+		if json.Unmarshal(record.Evidence, &proof) != nil {
+			continue
+		}
+		switch record.Kind {
+		case "attribute":
+			var a facts.Attribute
+			if json.Unmarshal(record.Value, &a) == nil && a.Validate() == nil && (a.AppVersion == "" || a.AppVersion == versions[record.PackageID]) && a.BooleanValue != nil {
+				claims.attributes = append(claims.attributes, AltAttributeProof{Name: a.Name, BooleanValue: *a.BooleanValue, Evidence: proof})
+			}
+		case "price":
+			var p facts.PriceObservation
+			if json.Unmarshal(record.Value, &p) == nil && p.Validate() == nil {
+				claims.prices = append(claims.prices, AltPriceProof{Usage: p.Usage, Period: p.Period, Evidence: proof})
+			}
+		}
+	}
+	for _, row := range prices {
+		claims := byTarget[row.PackageID]
+		if claims.priced {
+			continue
+		}
+		var p *facts.Price
+		if err := json.Unmarshal(row.Price, &p); err != nil {
+			return nil, fmt.Errorf("decode package price: %w", err)
+		}
+		if p != nil && p.Shown() {
+			claims.legacyPrice = &AltLegacyPriceProof{Type: p.Type, Period: p.Period, VerifiedAt: p.VerifiedAt}
+		}
+	}
+	out := make([]AlternativeIntentProof, 0, len(relations))
+	for _, relation := range relations {
+		var reasons []string
+		if err := json.Unmarshal([]byte(relation.Reasons), &reasons); err != nil {
+			return nil, err
+		}
+		claims := byTarget[relation.AlternativeID]
+		out = append(out, AlternativeIntentProof{
+			Reasons:     reasons,
+			Priced:      claims.priced,
+			Attributes:  claims.attributes,
+			Prices:      claims.prices,
+			LegacyPrice: claims.legacyPrice,
+		})
+	}
+	return out, nil
+}
+
 func IntentPagePath(row IndexRow, kind seo.PageKind, locale string) string {
 	return fmt.Sprintf("%s/%s", seo.OverviewPath(row.Facts(), locale), kind)
 }

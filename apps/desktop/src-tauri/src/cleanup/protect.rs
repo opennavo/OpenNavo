@@ -73,6 +73,7 @@ impl Engine {
         let protected = self.protected_list()?;
         let mut reports = self.reports.lock().map_err(poison)?;
         for entry in reports.values_mut() {
+            let entry = std::sync::Arc::make_mut(entry);
             // Keep backend execution evidence for already queued tasks; hide protected rows from the report.
             for category in &mut entry.report.categories {
                 for group in &mut category.groups {

@@ -167,38 +167,75 @@ fn inside(app: &tauri::AppHandle, label: &str, point: NSPoint) -> bool {
         })
 }
 
+fn near_menu_bar(point: NSPoint, mtm: MainThreadMarker) -> bool {
+    let screens = objc2_app_kit::NSScreen::screens(mtm);
+    if screens.is_empty() {
+        return true;
+    }
+    for screen in screens {
+        let frame = screen.frame();
+        let max_y = frame.origin.y + frame.size.height;
+        // Status items reside in the top menu bar band (including notched & auto-hidden bars).
+        if point.x >= frame.origin.x
+            && point.x <= frame.origin.x + frame.size.width
+            && point.y >= max_y - 64.0
+            && point.y <= max_y + 8.0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn mouse_down(app: &tauri::AppHandle, event: &NSEvent, mtm: MainThreadMarker) {
+    let monitor_open = monitor::popover::wants_visible(app);
+    let tray_open = super::wants_visible(app);
+    let kind = event.r#type();
+    if !monitor_open && !tray_open && kind == NSEventType::OtherMouseDown {
+        REOPEN.with(|guard| {
+            let mut guard = guard.borrow_mut();
+            if guard.last_status_click.is_some() {
+                guard.pointer_down(false, Instant::now());
+            }
+        });
+        return;
+    }
     let point = NSEvent::mouseLocation();
+    // Fast path for system-wide clicks outside any menu bar band while both popovers are hidden:
+    // skip locking status item slots and querying 9+ NSStatusBarButton windows, while preserving
+    // RightMouseDown status-item detection inside the menu bar band for context menu reopen suppression.
+    if !monitor_open && !tray_open && !near_menu_bar(point, mtm) {
+        REOPEN.with(|guard| {
+            let mut guard = guard.borrow_mut();
+            if guard.last_status_click.is_some() {
+                guard.pointer_down(false, Instant::now());
+            }
+        });
+        return;
+    }
     let updates = updates_at(app, point);
     let status = updates || monitor::menubar::contains_point(point, mtm);
     REOPEN.with(|guard| guard.borrow_mut().pointer_down(status, Instant::now()));
     // Both global and local monitors must exclude status buttons. A status click
     // can arrive globally with no local NSWindow while our app is inactive.
-    if status && event.r#type() == NSEventType::LeftMouseDown {
+    if status && kind == NSEventType::LeftMouseDown {
         return;
     }
-    if monitor::popover::wants_visible(app) && !inside(app, monitor::POPOVER_LABEL, point) {
+    if monitor_open && !inside(app, monitor::POPOVER_LABEL, point) {
         monitor::popover::hide(app); // Also cancels a not-yet-mounted/pending show.
     }
-    if app
-        .get_webview_window(super::LABEL)
-        .is_some_and(|window| window.is_visible().unwrap_or(false))
-        && !inside(app, super::LABEL, point)
-    {
+    if tray_open && !inside(app, super::LABEL, point) {
         super::hide(app);
     }
 }
 
 fn escape(app: &tauri::AppHandle) -> bool {
-    let visible = [super::LABEL, monitor::POPOVER_LABEL].iter().any(|label| {
-        app.get_webview_window(label)
-            .is_some_and(|window| window.is_visible().unwrap_or(false))
-    });
-    if visible {
+    let open = super::wants_visible(app) || monitor::popover::wants_visible(app);
+    if open {
         monitor::popover::hide(app);
         super::hide(app);
     }
-    visible
+    open
 }
 
 pub(crate) fn install(app: &tauri::AppHandle) {

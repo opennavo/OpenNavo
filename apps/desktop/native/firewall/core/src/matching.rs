@@ -1,11 +1,107 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::types::*;
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    borrow::Borrow,
+    collections::HashSet,
+    fmt,
+    hash::{Hash, Hasher},
+    net::IpAddr,
+    ops::Deref,
+    sync::Arc,
+};
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlockEntry(Arc<str>);
+
+impl BlockEntry {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl Deref for BlockEntry {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl AsRef<str> for BlockEntry {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+impl Borrow<str> for BlockEntry {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+impl Hash for BlockEntry {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+impl From<&str> for BlockEntry {
+    fn from(value: &str) -> Self {
+        Self(Arc::from(value))
+    }
+}
+impl From<String> for BlockEntry {
+    fn from(value: String) -> Self {
+        Self(Arc::from(value))
+    }
+}
+impl PartialEq<str> for BlockEntry {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+impl PartialEq<&str> for BlockEntry {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+impl PartialEq<String> for BlockEntry {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+impl fmt::Debug for BlockEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+impl fmt::Display for BlockEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
+impl serde::Serialize for BlockEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+impl<'de> serde::Deserialize<'de> for BlockEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = BlockEntry;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BlockEntry::from(value))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(BlockEntry::from(value))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
 
 pub const MAX_LIST_BYTES: usize = 50 * 1024 * 1024;
 pub const MAX_LIST_ENTRIES: usize = 1_000_000;
 
-fn parse_literal(value: &str) -> Option<IpAddr> {
+pub(crate) fn parse_literal(value: &str) -> Option<IpAddr> {
     let value = value.trim();
     let value = value
         .strip_prefix('[')
@@ -77,18 +173,24 @@ pub fn normalize_remote(value: &str) -> Result<String, FirewallErrorCode> {
     }
 }
 
-fn address(ip: IpAddr) -> (u128, u8) {
+pub(crate) fn address(ip: IpAddr) -> (u128, u8) {
     match ip {
         IpAddr::V4(ip) => (u32::from(ip) as u128, 32),
         IpAddr::V6(ip) => (u128::from(ip), 128),
     }
 }
-fn masked(ip: u128, bits: u8, prefix: u8) -> u128 {
+pub(crate) fn masked(ip: u128, bits: u8, prefix: u8) -> u128 {
     if prefix == 0 {
         0
     } else {
         ip >> (bits - prefix) << (bits - prefix)
     }
+}
+
+pub(crate) fn wildcard_suffix_matches(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() + 1
+        && host.ends_with(suffix)
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
 pub fn remote_matches(rule: &str, ip: &str, host: Option<&str>) -> bool {
@@ -104,9 +206,16 @@ pub fn remote_matches(rule: &str, ip: &str, host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = host.trim_end_matches('.');
+    let lower;
+    let host = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = trimmed.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        trimmed
+    };
     if let Some(suffix) = rule.strip_prefix("*.") {
-        host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}"))
+        wildcard_suffix_matches(host, suffix)
     } else {
         rule == host
     }
@@ -114,51 +223,121 @@ pub fn remote_matches(rule: &str, ip: &str, host: Option<&str>) -> bool {
 
 #[derive(Default, Debug, Clone)]
 pub struct BlockIndex {
-    hosts: HashSet<String>,
-    wildcards: HashSet<String>,
+    hosts: HashSet<BlockEntry>,
+    wildcards: HashSet<BlockEntry>,
     networks: HashSet<(u128, u8, u8)>,
+    v4_prefixes: u64,
+    v6_prefixes: u128,
+    v6_prefix_128: bool,
 }
 impl BlockIndex {
     pub fn new(entries: &[String]) -> Self {
         let mut index = Self::default();
         for item in entries {
-            if let Some((ip, prefix)) = parse_network(item) {
-                let (ip, bits) = address(ip);
-                index
-                    .networks
-                    .insert((masked(ip, bits, prefix), bits, prefix));
-            } else if item.contains('/') {
-                continue;
-            } else if let Some(suffix) = item.strip_prefix("*.") {
-                index.wildcards.insert(suffix.into());
-            } else {
-                index.hosts.insert(item.clone());
-            }
+            index.insert_entry(item.as_str(), None);
         }
         index
     }
-    pub fn matches(&self, ip: &str, host: Option<&str>) -> bool {
-        if let Some(ip) = parse_ip(ip) {
+    pub fn from_entries(entries: &[BlockEntry]) -> Self {
+        let mut index = Self::default();
+        for item in entries {
+            index.insert_entry(item.as_str(), Some(item));
+        }
+        index
+    }
+    fn insert_entry(&mut self, item: &str, shared: Option<&BlockEntry>) {
+        if let Some((ip, prefix)) = parse_network(item) {
             let (ip, bits) = address(ip);
-            if (0..=bits).any(|prefix| {
-                self.networks
-                    .contains(&(masked(ip, bits, prefix), bits, prefix))
-            }) {
-                return true;
+            self.networks
+                .insert((masked(ip, bits, prefix), bits, prefix));
+            if bits == 32 {
+                self.v4_prefixes |= 1u64 << prefix;
+            } else if prefix == 128 {
+                self.v6_prefix_128 = true;
+            } else {
+                self.v6_prefixes |= 1u128 << prefix;
+            }
+        } else if item.contains('/') {
+            // Invalid CIDR; ignored like parse_network None.
+        } else if let Some(suffix) = item.strip_prefix("*.") {
+            self.wildcards.insert(BlockEntry::from(suffix));
+        } else if let Some(shared) = shared {
+            self.hosts.insert(shared.clone());
+        } else {
+            self.hosts.insert(BlockEntry::from(item));
+        }
+    }
+    pub fn has_networks(&self) -> bool {
+        !self.networks.is_empty()
+    }
+    #[cfg(test)]
+    pub(crate) fn host_ptr(&self, host: &str) -> Option<*const u8> {
+        self.hosts.get(host).map(|entry| entry.as_str().as_ptr())
+    }
+    pub(crate) fn matches_parsed(&self, ip: Option<(u128, u8)>, host: Option<&str>) -> bool {
+        if !self.networks.is_empty()
+            && let Some((ip, bits)) = ip
+        {
+            if bits == 32 {
+                let mut mask = self.v4_prefixes;
+                while mask != 0 {
+                    let prefix = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    if self
+                        .networks
+                        .contains(&(masked(ip, 32, prefix), 32, prefix))
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                if self.v6_prefix_128 && self.networks.contains(&(ip, 128, 128)) {
+                    return true;
+                }
+                let mut mask = self.v6_prefixes;
+                while mask != 0 {
+                    let prefix = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    if self
+                        .networks
+                        .contains(&(masked(ip, 128, prefix), 128, prefix))
+                    {
+                        return true;
+                    }
+                }
             }
         }
         if let Some(host) = host {
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
-            if self.hosts.contains(&host) {
+            if self.hosts.contains(host) {
                 return true;
             }
-            for (position, _) in host.match_indices('.') {
-                if self.wildcards.contains(&host[position + 1..]) {
-                    return true;
+            if !self.wildcards.is_empty() {
+                for (position, _) in host.match_indices('.') {
+                    if self.wildcards.contains(&host[position + 1..]) {
+                        return true;
+                    }
                 }
             }
         }
         false
+    }
+    pub fn matches(&self, ip: &str, host: Option<&str>) -> bool {
+        let parsed_ip = (!self.networks.is_empty())
+            .then(|| parse_ip(ip).map(address))
+            .flatten();
+        let parsed_host = if !self.hosts.is_empty() || !self.wildcards.is_empty() {
+            host.map(|raw| {
+                let trimmed = raw.trim_end_matches('.');
+                if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                    std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(trimmed)
+                }
+            })
+        } else {
+            None
+        };
+        self.matches_parsed(parsed_ip, parsed_host.as_deref())
     }
 }
 
@@ -178,12 +357,15 @@ const LOCAL_NAMES: &[&str] = &[
     "ip6-allhosts",
 ];
 
-pub fn parse_blocklist(bytes: &[u8]) -> Result<Vec<String>, FirewallErrorCode> {
+fn parse_blocklist_into<T>(bytes: &[u8]) -> Result<Vec<T>, FirewallErrorCode>
+where
+    T: From<String> + Borrow<str> + Eq + Hash + Ord,
+{
     if bytes.len() > MAX_LIST_BYTES {
         return Err(FirewallErrorCode::BlocklistTooLarge);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| FirewallErrorCode::BlocklistFormat)?;
-    let mut entries = HashSet::new();
+    let mut entries = HashSet::<T>::new();
     let mut count = 0;
     let mut first = true;
     for line in text.trim_start_matches('\u{feff}').lines() {
@@ -216,8 +398,9 @@ pub fn parse_blocklist(bytes: &[u8]) -> Result<Vec<String>, FirewallErrorCode> {
             if hosts && (normalized.contains('/') || parse_ip(&normalized).is_some()) {
                 continue;
             }
-            if !LOCAL_NAMES.contains(&normalized.as_str()) {
-                entries.insert(normalized);
+            if !LOCAL_NAMES.contains(&normalized.as_str()) && !entries.contains(normalized.as_str())
+            {
+                entries.insert(T::from(normalized));
             }
         }
     }
@@ -227,6 +410,14 @@ pub fn parse_blocklist(bytes: &[u8]) -> Result<Vec<String>, FirewallErrorCode> {
     let mut entries: Vec<_> = entries.into_iter().collect();
     entries.sort();
     Ok(entries)
+}
+
+pub fn parse_blocklist(bytes: &[u8]) -> Result<Vec<String>, FirewallErrorCode> {
+    parse_blocklist_into(bytes)
+}
+
+pub(crate) fn parse_blocklist_shared(bytes: &[u8]) -> Result<Vec<BlockEntry>, FirewallErrorCode> {
+    parse_blocklist_into(bytes)
 }
 
 pub fn identity_key(app: &FirewallApp) -> String {

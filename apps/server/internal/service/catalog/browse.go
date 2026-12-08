@@ -250,24 +250,26 @@ func (s *PublicService) buildBrowse(ctx context.Context, kind string) (map[strin
 	if s.Cache == nil {
 		return directories, nil
 	}
-	save := func(directory store.BrowseDirectory, locale, bucket string, page int) {
+	entries := make([]cache.Entry, 0, len(directories)*30+1)
+	collect := func(directory store.BrowseDirectory, locale, bucket string, page int) {
 		value, err := directory.Page(bucket, page)
 		if err != nil {
 			return
 		}
 		if data, err := json.Marshal(value); err == nil {
-			_ = s.Cache.Save(ctx, browseKey(kind, locale, bucket, page), data, browseStaleTTL)
+			entries = append(entries, cache.Entry{Key: browseKey(kind, locale, bucket, page), Value: data, TTL: browseStaleTTL})
 		}
 	}
 	for locale, directory := range directories {
 		for _, b := range directory.Buckets {
 			for p := 1; p <= b.Pages; p++ {
-				save(directory, locale, b.Key, p)
+				collect(directory, locale, b.Key, p)
 			}
 		}
-		save(directory, locale, "", 1)
+		collect(directory, locale, "", 1)
 	}
-	_ = s.Cache.Save(ctx, browseFreshKey(kind), []byte(rand.Text()), browseTTL)
+	entries = append(entries, cache.Entry{Key: browseFreshKey(kind), Value: []byte(rand.Text()), TTL: browseTTL})
+	_ = cache.SaveMany(ctx, s.Cache, entries)
 	return directories, nil
 }
 

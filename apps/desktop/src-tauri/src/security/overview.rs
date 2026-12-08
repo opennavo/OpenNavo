@@ -43,16 +43,12 @@ impl Service {
         };
         let settings = self.settings.read().map_err(poison)?.clone();
         let open_findings = self.database.with(|c| {
-            let mut statement = c.prepare("SELECT value FROM security_findings")?;
-            let rows = statement
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut open = 0_u64;
-            for row in rows {
-                let finding: AvFinding = serde_json::from_str(&row)?;
-                open += u64::from(finding.status == FindingStatus::Open);
-            }
-            Ok(open)
+            let count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM security_findings WHERE json_extract(value, '$.status') = 'open'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as u64)
         })?;
         let attention = open_findings + startup.pending_review;
         Ok(SecurityOverview {

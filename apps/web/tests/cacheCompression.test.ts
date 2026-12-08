@@ -1,9 +1,11 @@
 import { performance } from 'node:perf_hooks';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
-import { createStorage } from 'unstorage';
+import { createStorage, prefixStorage, type Driver } from 'unstorage';
 import memoryDriver from 'unstorage/drivers/memory';
-import { boundedCache, MAX_CACHE_ENTRY_BYTES } from '../server/utils/boundedCache';
+import { boundedCache, MAX_CACHE_ENTRY_BYTES, purgeBoundedStorage } from '../server/utils/boundedCache';
+import { clearOgImageCache } from '../server/utils/ogCache';
+import { PAGE_CACHE_BASE, pageCacheMatcher, pageCachePrefixes } from '../server/utils/pageCache';
 import { clearSiteStyles, registerSiteStyle, renderSiteStyleTag } from '../server/utils/siteStyles';
 
 // A synthetic SSR entry with varied links, localized text and serialized payload, about 111KiB.
@@ -177,4 +179,100 @@ it('isolates image eviction from page entries and retains the image TTL after su
   await images.clear!(); // Represents eviction/expiry in the independent image cache.
   expect(await storage.getItem('cache:nitro:routes:page')).toEqual({ body: 'page' });
   expect(await storage.getItem('cache:nuxt-og-image:6:image')).toBeNull();
+});
+
+it('avoids JSON.parse inside boundedCache on compressed hits and batch-unlinks Redis keys via SCAN', async () => {
+  const inner = memoryDriver();
+  const cache = boundedCache(inner);
+  await cache.setItem!('nitro:routes:_:fast.json', page, {});
+
+  const parseSpy = vi.spyOn(JSON, 'parse');
+  try {
+    expect(await cache.getItem('nitro:routes:_:fast.json')).toBe(page);
+    expect(parseSpy).not.toHaveBeenCalled();
+  } finally {
+    parseSpy.mockRestore();
+  }
+
+  const base = 'opennavo:web:cache:build-1:fp';
+  const redisKeys = [
+    `${base}:${PAGE_CACHE_BASE}:appsordinaryapp.111.json`,
+    `${base}:${PAGE_CACHE_BASE}:appsordinaryapp.222.json`,
+    `${base}:${PAGE_CACHE_BASE}:appsotherapp.333.json`
+  ];
+  const scan = vi.fn(async (_cursor: string | number, _m: 'MATCH', pattern: string) => {
+    const regex = new RegExp(`^${pattern.replace(/\*/g, '.*')}$`);
+    return ['0', redisKeys.filter(k => regex.test(k))] as [string, string[]];
+  });
+  const unlink = vi.fn(async (...keys: string[]) => keys.length);
+  const getKeys = vi.fn(async () => {
+    throw new Error('getKeys must not load full Redis keyspace when ioredis SCAN is available');
+  });
+  const redisBacked: Driver = {
+    name: 'redis',
+    options: { base },
+    getInstance: () => ({ scan, unlink }),
+    getItem: async () => null,
+    hasItem: async () => false,
+    setItem: async () => undefined,
+    removeItem: async () => undefined,
+    getKeys
+  };
+  const storage = createStorage({ driver: boundedCache(redisBacked) });
+  const paths = ['/apps/ordinary-app'];
+  const removed = await purgeBoundedStorage(storage, {
+    base: PAGE_CACHE_BASE,
+    matches: pageCacheMatcher(paths),
+    hintPrefixes: pageCachePrefixes(paths)
+  });
+  expect(removed).toBe(2);
+  expect(getKeys).not.toHaveBeenCalled();
+  expect(scan).toHaveBeenCalledWith('0', 'MATCH', `${base}:${PAGE_CACHE_BASE}:appsordinaryapp*`, 'COUNT', 512);
+  expect(unlink).toHaveBeenCalledExactlyOnceWith(redisKeys[0], redisKeys[1]);
+});
+
+it('filters non-Redis purgeMatching by base prefix and resolves custom storage mounts and parent submounts', async () => {
+  const globalRoot = createStorage();
+  globalRoot.mount('cache', boundedCache(memoryDriver()));
+  await globalRoot.setItem('cache:nitro:routes:_:index.global.json', { body: 'global' });
+
+  vi.stubGlobal('useStorage', (ns = '') => (ns ? prefixStorage(globalRoot, ns) : globalRoot));
+  try {
+    const customRoot = createStorage();
+    const cacheDriver = memoryDriver();
+    customRoot.mount('cache', boundedCache(cacheDriver));
+
+    // Populate route keys, sibling non-route keys in the same 'cache' mount, and unmounted sub-prefix OG keys.
+    await customRoot.setItem('cache:nitro:routes:_:index.home.json', { body: 'home' });
+    await customRoot.setItem('cache:nitro:routes:_:sitemap.route.json', { body: 'sitemap-route' });
+    await customRoot.setItem('cache:sitemap-package-manifest-v1', { manifest: true });
+    await customRoot.setItem('cache:site-settings:invalidated-at', 12345);
+    await customRoot.setItem('cache:nitro:handlers:feed.json', { feed: true });
+    await customRoot.setItem('cache:nuxt-og-image:6.10.3:apps:ordinary-app:opt:comp', 'og-1');
+    await customRoot.setItem('cache:nuxt-og-image:6.10.3:apps:other-app:opt:comp', 'og-2');
+
+    const customCache = prefixStorage(customRoot, 'cache');
+    const removedRoutes = await purgeBoundedStorage(customCache, {
+      base: PAGE_CACHE_BASE,
+      mount: 'cache:',
+      matches: pageCacheMatcher(['/', '/sitemap', '/site-settings', '/nitro'])
+    });
+    expect(removedRoutes).toBe(2);
+    // Sibling non-route keys in 'cache' and global storage must remain untouched.
+    expect(await customRoot.getItem('cache:sitemap-package-manifest-v1')).toEqual({ manifest: true });
+    expect(await customRoot.getItem('cache:site-settings:invalidated-at')).toBe(12345);
+    expect(await customRoot.getItem('cache:nitro:handlers:feed.json')).toEqual({ feed: true });
+    expect(await globalRoot.getItem('cache:nitro:routes:_:index.global.json')).toEqual({ body: 'global' });
+
+    // Unmounted sub-prefix ('cache:nuxt-og-image:' falling back to parent 'cache:' mount) must only purge under 'nuxt-og-image:'.
+    await customRoot.setItem('cache:nitro:routes:_:appsordinaryapp.111.json', { body: 'app-page' });
+    const customOg = prefixStorage(customRoot, 'cache:nuxt-og-image');
+    const removedOg = await clearOgImageCache(customOg, ['/apps/ordinary-app'], true);
+    expect(removedOg).toBe(1);
+    expect(await customRoot.getItem('cache:nuxt-og-image:6.10.3:apps:ordinary-app:opt:comp')).toBeNull();
+    expect(await customRoot.getItem('cache:nuxt-og-image:6.10.3:apps:other-app:opt:comp')).toBe('og-2');
+    expect(await customRoot.getItem('cache:nitro:routes:_:appsordinaryapp.111.json')).toEqual({ body: 'app-page' });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

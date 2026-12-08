@@ -44,6 +44,7 @@ MAX_TEXT = 900
 MAX_LIST = 12
 PUBLIC_GCRA_MAX_ENTRIES = 10_000
 PUBLIC_GCRA_OVERFLOW_SHARDS = 64
+PUBLIC_GCRA_SWEEP_SECONDS = 5.0
 _PUBLIC_GCRA_HASH_KEY = secrets.token_bytes(32)
 _TOKEN = re.compile(r"^[a-z0-9][a-z0-9+_.@-]{0,127}$")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
@@ -1235,7 +1236,20 @@ class PublicGCRALimiter:
         self.max_entries = max_entries
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
         self._overflow: list[_Bucket | None] = [None] * PUBLIC_GCRA_OVERFLOW_SHARDS
+        self._min_expires: float = float("inf")
+        self._last_sweep: float | None = None
         self._lock = asyncio.Lock()
+
+    def _sweep_expired(self, current: float) -> None:
+        expired_keys = [
+            bucket_key for bucket_key, bucket in self._buckets.items() if bucket.expires <= current
+        ]
+        for bucket_key in expired_keys:
+            del self._buckets[bucket_key]
+        self._min_expires = min(
+            (bucket.expires for bucket in self._buckets.values()), default=float("inf")
+        )
+        self._last_sweep = current
 
     def _overflow_index(self, key: str) -> int:
         digest = hashlib.blake2b(key.encode(), key=_PUBLIC_GCRA_HASH_KEY, digest_size=8).digest()
@@ -1253,12 +1267,22 @@ class PublicGCRALimiter:
         key = _rate_limit_identity(key)
         current = time.monotonic() if now is None else now
         async with self._lock:
-            for bucket_key, bucket in list(self._buckets.items()):
-                if bucket.expires <= current:
-                    del self._buckets[bucket_key]
+            if self._last_sweep is None:
+                self._last_sweep = current
             old = self._buckets.get(key)
             if old is not None:
-                self._buckets.move_to_end(key)
+                if old.expires <= current:
+                    del self._buckets[key]
+                    old = None
+                    if not self._buckets:
+                        self._min_expires = float("inf")
+                else:
+                    self._buckets.move_to_end(key)
+            if current >= self._min_expires and (
+                (old is None and len(self._buckets) >= self.max_entries)
+                or abs(current - self._last_sweep) >= PUBLIC_GCRA_SWEEP_SECONDS
+            ):
+                self._sweep_expired(current)
             overflow_index = (
                 self._overflow_index(key)
                 if old is None and len(self._buckets) >= self.max_entries
@@ -1276,6 +1300,8 @@ class PublicGCRALimiter:
             else:
                 self._buckets[key] = _Bucket(next_tat, next_tat)
                 self._buckets.move_to_end(key)
+                if next_tat < self._min_expires:
+                    self._min_expires = next_tat
             remaining = max(0, self.count - int((next_tat - current) / self.interval + 0.999))
             return True, 0, remaining
 

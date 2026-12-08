@@ -22,3 +22,24 @@ func (r Redis) Save(ctx context.Context, key string, value []byte, ttl time.Dura
 	}
 	return r.Client.Set(ctx, key, value, ttl).Err()
 }
+
+func (r Redis) SaveMany(ctx context.Context, entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	_, err := r.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for _, entry := range entries {
+			if len(entry.Value) > 512*1024 {
+				pipe.Unlink(ctx, entry.Key)
+				continue
+			}
+			ttl := entry.TTL
+			if ttl <= 0 || ttl > time.Hour {
+				ttl = time.Hour
+			}
+			pipe.Set(ctx, entry.Key, entry.Value, ttl)
+		}
+		return nil
+	})
+	return err
+}

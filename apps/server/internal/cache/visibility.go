@@ -24,6 +24,9 @@ type visibilityScope struct {
 // Scope pins the generation before loading public data. A failed generation
 // read bypasses the optional cache, so it cannot admit an old public response.
 func Scope(ctx context.Context, backend Backend) Backend {
+	if _, ok := backend.(visibilityScope); ok {
+		return backend
+	}
 	if source, ok := backend.(Visibility); ok {
 		if source.Backend == nil {
 			return nil
@@ -45,6 +48,10 @@ func (s Visibility) Load(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (s Visibility) Save(context.Context, string, []byte, time.Duration) error {
+	return errors.New("visibility cache writes require a refill scope")
+}
+
+func (s Visibility) SaveMany(context.Context, []Entry) error {
 	return errors.New("visibility cache writes require a refill scope")
 }
 
@@ -78,4 +85,22 @@ func (s visibilityScope) Save(ctx context.Context, key string, data []byte, ttl 
 	// If visibility commits between the check and this write, the old key is
 	// still unreachable by readers scoped to the new generation.
 	return s.Backend.Save(ctx, s.key(key), data, ttl)
+}
+
+func (s visibilityScope) SaveMany(ctx context.Context, entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	current, err := s.Generation(ctx)
+	if err != nil {
+		return err
+	}
+	if current != s.generation {
+		return errors.New("discarded stale visibility cache refill")
+	}
+	scoped := make([]Entry, len(entries))
+	for i, entry := range entries {
+		scoped[i] = Entry{Key: s.key(entry.Key), Value: entry.Value, TTL: entry.TTL}
+	}
+	return SaveMany(ctx, s.Backend, scoped)
 }

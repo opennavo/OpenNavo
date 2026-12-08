@@ -11,7 +11,7 @@ import (
 	"github.com/opennavo/opennavo/server/internal/store"
 )
 
-func (s *PublicService) normalizedFacts(ctx context.Context, d *publicapi.PackageDetail, p store.PublicPackage, locale string) error {
+func (s *PublicService) normalizedFactsWithRecords(ctx context.Context, d *publicapi.PackageDetail, p store.PublicPackage, locale string, records []facts.Record) error {
 	now := time.Now()
 	if s.Now != nil {
 		now = s.Now()
@@ -73,27 +73,18 @@ func (s *PublicService) normalizedFacts(ctx context.Context, d *publicapi.Packag
 	if d.MacosSupplement != nil {
 		view["macosSupplement"] = d.MacosSupplement
 	}
-	prices, err := s.priceFacts(ctx, d, p.ID, now)
+	prices := priceFactsFromRecords(d, records, now)
+	security, err := s.securityFactsFromRecords(ctx, d, p.ID, records, now)
 	if err != nil {
 		return err
 	}
-	security, err := s.securityFacts(ctx, d, p.ID, now)
+	alternatives, err := s.alternativeFactsFromRecords(ctx, d, p.ID, locale, records, now)
 	if err != nil {
 		return err
 	}
-	alternatives, err := s.alternativeFacts(ctx, d, p.ID, locale, now)
-	if err != nil {
-		return err
-	}
-	issues, err := s.issueFacts(ctx, p.ID, locale, now)
-	if err != nil {
-		return err
-	}
+	issues := issueFactsFromRecords(records, locale, now)
 	view["issues"] = issues
-	integrations, err := s.integrationFacts(ctx, p.ID, p.Version, now)
-	if err != nil {
-		return err
-	}
+	integrations := integrationFactsFromRecords(records, p.Version, now)
 	view["integrations"] = integrations
 	view["alternatives"] = alternatives
 	view["security"] = security

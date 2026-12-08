@@ -25,7 +25,7 @@ func (s *Service) UploadAgent(ctx context.Context, kind string, data []byte, sou
 	if key == "" {
 		key = uuid.NewString()
 	}
-	result, err := agentgate.Control(ctx, s.Store.DB, agentgate.Owner(op.AgentClientID, op.AgentTokenID), "UploadAsset", key,
+	result, err := agentgate.Control(ctx, s.Store, agentgate.Owner(op.AgentClientID, op.AgentTokenID), "UploadAsset", key,
 		map[string]any{"kind": kind, "sourceUrl": source, "sha256": agentgate.Hash(data)}, op.DryRun,
 		func(tx *gorm.DB) (any, error) {
 			if op.DryRun {

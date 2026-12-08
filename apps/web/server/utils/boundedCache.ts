@@ -15,11 +15,41 @@ const compress = promisify(gzip);
 const decompress = promisify(gunzip);
 const GZIP_PREFIX = 'gz1:';
 const compressible = (key: string) => key.startsWith('nitro:routes:') || key.startsWith('nitro:handlers:');
+const REDIS_SCAN_COUNT = 512;
+const REDIS_UNLINK_BATCH = 256;
+
+interface RedisScanClient {
+  scan: (
+    cursor: string | number,
+    matchToken: 'MATCH',
+    pattern: string,
+    countToken: 'COUNT',
+    count: number
+  ) => Promise<[string | number, string[]]>;
+  unlink: (...keys: string[]) => Promise<number>;
+}
+
+export interface PurgableDriver extends Driver {
+  purgeMatching?: (
+    base: string,
+    matches: (key: string) => boolean,
+    hintPrefixes?: ReadonlySet<string>
+  ) => Promise<number>;
+}
+
+function isRedisScanClient(value: unknown): value is RedisScanClient {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<RedisScanClient>;
+  return typeof candidate.scan === 'function' && typeof candidate.unlink === 'function';
+}
 
 // Nitro 2.x uses staleMaxAge for headers, but does not stop SWR reads at that age.
 // Enforce explicit response lifetimes here for both Redis and the memory fallback.
 function responseDeadline(key: string, value: unknown): number | undefined {
   if (!compressible(key) || typeof value !== 'string') return;
+  if (!value.includes('s-maxage=') || !value.includes('stale-while-revalidate=') || !value.includes('"mtime"')) {
+    return;
+  }
   try {
     const entry = JSON.parse(value) as {
       mtime?: number;
@@ -39,13 +69,27 @@ function responseDeadline(key: string, value: unknown): number | undefined {
 
 async function decode(key: string, value: Awaited<ReturnType<Driver['getItem']>>) {
   if (!compressible(key)) return value;
+  let embeddedDeadline: number | undefined;
+  let rawBytesChecked = false;
   if (typeof value === 'string' && value.startsWith(GZIP_PREFIX)) {
+    let encodedOffset = GZIP_PREFIX.length;
+    if (value.charCodeAt(encodedOffset) === 64 /* '@' */) {
+      const colon = value.indexOf(':', encodedOffset + 1);
+      if (colon > encodedOffset + 1) {
+        const parsed = Number(value.slice(encodedOffset + 1, colon));
+        if (Number.isInteger(parsed) && parsed >= 0) {
+          if (parsed > 0 && Date.now() >= parsed) return null;
+          embeddedDeadline = parsed;
+          encodedOffset = colon + 1;
+        }
+      }
+    }
     try {
-      value = (
-        await decompress(Buffer.from(value.slice(GZIP_PREFIX.length), 'base64'), {
-          maxOutputLength: MAX_CACHE_ENTRY_BYTES
-        })
-      ).toString('utf8');
+      const buffer = await decompress(Buffer.from(value.slice(encodedOffset), 'base64'), {
+        maxOutputLength: MAX_CACHE_ENTRY_BYTES
+      });
+      value = buffer.toString('utf8');
+      rawBytesChecked = true;
     } catch {
       // A damaged/oversized compressed value is a miss; Nitro can repopulate the same key.
       return null;
@@ -53,17 +97,21 @@ async function decode(key: string, value: Awaited<ReturnType<Driver['getItem']>>
   }
   if (typeof value === 'string') {
     const restored = restoreSiteStylesInCacheValue(value);
-    if (restored === null || Buffer.byteLength(restored, 'utf8') > MAX_CACHE_ENTRY_BYTES) {
+    if (restored === null) return null;
+    if ((!rawBytesChecked || restored !== value) && Buffer.byteLength(restored, 'utf8') > MAX_CACHE_ENTRY_BYTES) {
       return null;
     }
     value = restored;
+  }
+  if (embeddedDeadline !== undefined) {
+    return embeddedDeadline > 0 && Date.now() >= embeddedDeadline ? null : value;
   }
   const deadline = responseDeadline(key, value);
   return deadline !== undefined && Date.now() >= deadline ? null : value;
 }
 
 // Bound actual Redis retention, including callers that supply their own TTL.
-export function boundedCache(driver: Driver, namespace = ''): Driver {
+export function boundedCache(driver: Driver, namespace = ''): PurgableDriver {
   // Nitro releases render deduplication before its background storage write finishes. Register each
   // mutation before gzip can yield, so reads and purges also account for writes still being compressed.
   const pending = new Map<string, Promise<void>>();
@@ -134,7 +182,7 @@ export function boundedCache(driver: Driver, namespace = ''): Driver {
         let stored = value;
         if (compressible(key)) {
           const compact = stripSiteStylesFromCacheValue(value);
-          const encoded = GZIP_PREFIX + (await compress(compact, { level: 6 })).toString('base64');
+          const encoded = `${GZIP_PREFIX}@${deadline ?? 0}:${(await compress(compact, { level: 6 })).toString('base64')}`;
           if (Buffer.byteLength(encoded) < Buffer.byteLength(value)) stored = encoded;
         }
         await driver.setItem?.(key, stored, { ...options, ttl });
@@ -143,6 +191,105 @@ export function boundedCache(driver: Driver, namespace = ''): Driver {
     removeItem(key, options) {
       // A purge (or oversized replacement above) must finish after older writes, never before them.
       return mutate(key, () => driver.removeItem?.(key, options));
+    },
+    async purgeMatching(base = '', matches, hintPrefixes) {
+      const prefix = base ? `${base}:` : '';
+      await Promise.all(
+        [...pending]
+          .filter(([key]) => (!prefix || key === base || key.startsWith(prefix)) && matches(key))
+          .map(([, settled]) => settled)
+      );
+      const client = driver.getInstance?.();
+      if (isRedisScanClient(client)) {
+        const rawBase = ((driver.options as { base?: string } | undefined)?.base ?? '').replace(/:+$/, '');
+        const redisPrefix = rawBase ? `${rawBase}:` : '';
+        const singleHint = hintPrefixes?.size === 1 ? [...hintPrefixes][0]?.replace(/[*?[\]\\]/g, '') : undefined;
+        const pattern = `${redisPrefix}${prefix}${singleHint ?? ''}*`;
+        let cursor = '0';
+        let removed = 0;
+        do {
+          const [nextCursor, rawKeys] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', REDIS_SCAN_COUNT);
+          cursor = String(nextCursor);
+          const matchingRawKeys: string[] = [];
+          for (const rawKey of rawKeys) {
+            const relKey = redisPrefix && rawKey.startsWith(redisPrefix) ? rawKey.slice(redisPrefix.length) : rawKey;
+            if ((prefix && relKey !== base && !relKey.startsWith(prefix)) || !matches(relKey)) continue;
+            const inflight = pending.get(relKey);
+            if (inflight) await inflight;
+            matchingRawKeys.push(rawKey);
+          }
+          for (let offset = 0; offset < matchingRawKeys.length; offset += REDIS_UNLINK_BATCH) {
+            const chunk = matchingRawKeys.slice(offset, offset + REDIS_UNLINK_BATCH);
+            removed += await client.unlink(...chunk);
+          }
+        } while (cursor !== '0');
+        return removed;
+      }
+      const keys = (await driver.getKeys(base, {})).filter(
+        key => (!prefix || key === base || key.startsWith(prefix)) && matches(key)
+      );
+      await Promise.all(keys.map(key => mutate(key, () => driver.removeItem?.(key, {}))));
+      return keys.length;
     }
   };
+}
+
+export interface PurgeableStorageLike {
+  getKeys: (base?: string) => Promise<string[]>;
+  removeItem: (key: string) => Promise<void>;
+  getMount?: (key: string) => { driver: Driver; base: string };
+}
+
+function normalizeCacheKeyPart(value = ''): string {
+  return value.replace(/[/\\]/g, ':').replace(/:+/g, ':').replace(/^:|:$/g, '');
+}
+
+function normalizeCacheBasePrefix(value = ''): string {
+  const clean = normalizeCacheKeyPart(value);
+  return clean ? `${clean}:` : '';
+}
+
+export async function purgeBoundedStorage(
+  storage: PurgeableStorageLike,
+  options: {
+    base?: string;
+    mount?: string;
+    matches: (key: string) => boolean;
+    hintPrefixes?: ReadonlySet<string>;
+  }
+): Promise<number> {
+  const base = normalizeCacheKeyPart(options.base);
+  let candidateDriver: PurgableDriver | undefined;
+  let effectiveBase = base;
+  let storagePrefix = '';
+  let mountedBase = '';
+
+  if (typeof storage.getMount === 'function') {
+    storagePrefix = options.mount ? normalizeCacheBasePrefix(options.mount) : '';
+    const targetPrefix = normalizeCacheBasePrefix(`${storagePrefix}${base}`);
+    const lookupKey = targetPrefix || storagePrefix;
+    const mounted = storage.getMount(lookupKey);
+    mountedBase = normalizeCacheBasePrefix(mounted.base);
+    if (!mountedBase || targetPrefix.startsWith(mountedBase)) {
+      effectiveBase = targetPrefix.slice(mountedBase.length).replace(/:+$/g, '');
+      candidateDriver = mounted.driver as PurgableDriver;
+    }
+  }
+
+  if (candidateDriver?.purgeMatching) {
+    const needsRemap = mountedBase !== storagePrefix;
+    const effectiveMatches = needsRemap
+      ? (driverKey: string) => {
+          const fullKey = `${mountedBase}${driverKey}`;
+          const scopedKey =
+            storagePrefix && fullKey.startsWith(storagePrefix) ? fullKey.slice(storagePrefix.length) : fullKey;
+          return options.matches(scopedKey);
+        }
+      : options.matches;
+    return candidateDriver.purgeMatching(effectiveBase, effectiveMatches, options.hintPrefixes);
+  }
+  const keys = base ? await storage.getKeys(base) : await storage.getKeys();
+  const targets = keys.filter(options.matches);
+  await Promise.all(targets.map(key => storage.removeItem(key)));
+  return targets.length;
 }

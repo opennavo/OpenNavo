@@ -977,36 +977,47 @@ pub fn partial_cache(reason: CleanupReason, tool: Option<&str>) -> bool {
     }
 }
 
-/// A SQLite database or one of its companions. Deleting a member of the family while another is open is the one
-/// cache case that reliably corrupts data or sends the writer into a loop on an unlinked file, so the whole family
-/// stays while any member is held (Mole's `_mole_sqlite_database_in_use`). The returned path keeps its parent: two
-/// databases called `Cache.db` in different folders are not the same family.
-pub fn sqlite_family(path: &Path) -> Option<std::path::PathBuf> {
+fn ends_with_ignore_ascii_case(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+pub(crate) fn sqlite_family_base(path: &Path) -> Option<(&Path, &str)> {
     let name = path.file_name()?.to_str()?;
     let base = ["-wal", "-shm", "-journal"]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
         .unwrap_or(name);
-    let lower = base.to_ascii_lowercase();
-    (lower.ends_with(".db") || lower.ends_with(".sqlite") || lower.ends_with(".sqlite3"))
-        .then(|| path.with_file_name(base))
+    let bytes = base.as_bytes();
+    (ends_with_ignore_ascii_case(bytes, b".db")
+        || ends_with_ignore_ascii_case(bytes, b".sqlite")
+        || ends_with_ignore_ascii_case(bytes, b".sqlite3"))
+    .then(|| (path.parent().unwrap_or_else(|| Path::new("")), base))
+}
+
+/// A SQLite database or one of its companions. Deleting a member of the family while another is open is the one
+/// cache case that reliably corrupts data or sends the writer into a loop on an unlinked file, so the whole family
+/// stays while any member is held (Mole's `_mole_sqlite_database_in_use`). The returned path keeps its parent: two
+/// databases called `Cache.db` in different folders are not the same family.
+pub fn sqlite_family(path: &Path) -> Option<std::path::PathBuf> {
+    let (_, base) = sqlite_family_base(path)?;
+    Some(path.with_file_name(base))
 }
 
 /// Whether any process holding an open path belongs to the SQLite family of `path`.
 pub fn sqlite_family_held(open: &[std::path::PathBuf], path: &Path) -> bool {
-    let Some(base) = sqlite_family(path) else {
+    if open.is_empty() {
+        return false;
+    }
+    let Some(family) = sqlite_family_base(path) else {
         return false;
     };
     open.iter()
-        .any(|open| sqlite_family(open).as_deref() == Some(base.as_path()))
+        .any(|candidate| sqlite_family_base(candidate) == Some(family))
 }
 
 /// Whether two paths are members of the same SQLite family.
 pub fn same_sqlite_family(left: &Path, right: &Path) -> bool {
-    match (sqlite_family(left), sqlite_family(right)) {
-        (Some(left), Some(right)) => left == right,
-        _ => false,
-    }
+    sqlite_family_base(left).is_some_and(|family| sqlite_family_base(right) == Some(family))
 }
 pub const APPLE_CACHE_ALLOWLIST: &[&str] = &["com.apple.Safari", "com.apple.dt.Xcode"];
 pub const DEVICE_PLATFORMS: &[&str] = &["iOS", "watchOS", "tvOS", "xrOS", "visionOS", "macOS"];

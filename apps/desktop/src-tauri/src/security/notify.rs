@@ -14,6 +14,24 @@ fn localized(app: &tauri::AppHandle, key: &str) -> String {
         .or_else(|_| crate::native_i18n::text(crate::model::Locale::EnUs, key))
         .unwrap_or_default()
 }
+fn deliver_paste_blocked(app: &tauri::AppHandle, data: PasteBlocked) {
+    crate::deeplink::show_main(app);
+    let emit_blocked = |handle: &tauri::AppHandle, payload: PasteBlocked| {
+        if crate::events::PasteBlockedEvent(payload)
+            .emit_to(handle, "main")
+            .is_err()
+        {
+            log::warn!("Failed to send paste blocked event");
+        }
+    };
+    if let Some(router) = app.try_state::<Arc<crate::deeplink::Router>>() {
+        let ready_app = app.clone();
+        router.when_ready(move || emit_blocked(&ready_app, data));
+    } else {
+        emit_blocked(app, data);
+    }
+}
+
 pub fn paste_blocked(app: &tauri::AppHandle, data: PasteBlocked) -> tauri::Result<()> {
     let app = app.clone();
     // Leave the event-tap callback before showing UI; it has a strict OS deadline.
@@ -26,22 +44,28 @@ pub fn paste_blocked(app: &tauri::AppHandle, data: PasteBlocked) -> tauri::Resul
             })
             .await;
         }
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(window) = handle.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-            let title = localized(&handle, "security.pasteBlocked");
-            let _ = handle
-                .notification()
-                .builder()
-                .title(title)
-                .body(&data.app_name)
-                .show();
-            let _ = crate::events::PasteBlockedEvent(data).emit_to(&handle, "main");
-        });
+        let title = localized(&app, "security.pasteBlocked");
+        let _ = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(&data.app_name)
+            .show();
+        deliver_paste_blocked(&app, data);
+    });
+    Ok(())
+}
+
+pub fn paste_blocked_resurface(app: &tauri::AppHandle, data: PasteBlocked) -> tauri::Result<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let main_visible = app
+            .get_webview_window("main")
+            .and_then(|window| window.is_visible().ok())
+            .unwrap_or(false);
+        if !main_visible {
+            deliver_paste_blocked(&app, data);
+        }
     });
     Ok(())
 }

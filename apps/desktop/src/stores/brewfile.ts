@@ -1,4 +1,4 @@
-import { ref } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { i18n } from '@/i18n';
 import {
@@ -17,7 +17,7 @@ export const DESKTOP_BREWFILE_KEY = 'onv:desktop:brewfile:v1';
 export const useBrewfileStore = defineStore('brewfile', () => {
   const { t } = i18n.global;
   const toasts = useToasts();
-  const items = ref<BrewfileListItem[]>([]);
+  const items = shallowRef<BrewfileListItem[]>([]);
   const storageError = ref(false);
   try {
     items.value = parseBrewfileList(localStorage.getItem(DESKTOP_BREWFILE_KEY));
@@ -36,8 +36,8 @@ export const useBrewfileStore = defineStore('brewfile', () => {
       return false;
     }
   }
-  const has = (kind: PackageKind, token: string) =>
-    items.value.some(item => item.kind === kind && item.token === token);
+  const keySet = computed(() => new Set(items.value.map(item => `${item.kind}:${item.token}`)));
+  const has = (kind: PackageKind, token: string) => keySet.value.has(`${kind}:${token}`);
   function add(kind: PackageKind, token: string) {
     if (kind !== 'cask' || !isValidToken(token)) return;
     const next = addToBrewfileList(items.value, kind, token, new Date());

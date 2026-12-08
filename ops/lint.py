@@ -33,6 +33,19 @@ assert business_command[business_command.index('--maxmemory') + 1] == '256mb'
 postgres_command = services['postgres']['command']
 assert 'jit=off' in postgres_command
 assert 'shared_buffers=512MB' in postgres_command
+assert services['api']['deploy']['replicas'] == 2
+assert services['web']['deploy']['replicas'] == 2
+assert services['api']['environment']['DB_MAX_OPEN_CONNS'] == '20'
+assert services['worker']['environment']['DB_MAX_OPEN_CONNS'] == '20'
+assert services['api']['environment']['GOMEMLIMIT'] == '600MiB'
+assert services['worker']['environment']['GOMEMLIMIT'] == '750MiB'
+assert int(services['api']['deploy']['resources']['limits']['memory']) == 768 * 1024 * 1024
+assert int(services['worker']['deploy']['resources']['limits']['memory']) == 896 * 1024 * 1024
+assert int(services['mcp']['deploy']['resources']['limits']['memory']) == 320 * 1024 * 1024
+assert int(services['public-mcp']['deploy']['resources']['limits']['memory']) == 160 * 1024 * 1024
+expected_mcp_healthcheck = ['CMD', 'wget', '-q', '-T', '2', '-O', '/dev/null', 'http://127.0.0.1:8790/healthz']
+assert services['mcp']['healthcheck']['test'] == expected_mcp_healthcheck
+assert services['public-mcp']['healthcheck']['test'] == expected_mcp_healthcheck
 
 mcp_spec = importlib.util.spec_from_file_location('mcp_verification', ROOT / 'ops/verify-mcp.py')
 mcp_verification = importlib.util.module_from_spec(mcp_spec)

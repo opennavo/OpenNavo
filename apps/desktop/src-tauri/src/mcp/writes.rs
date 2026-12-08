@@ -1530,7 +1530,7 @@ mod tests {
             .reports
             .lock()
             .expect("cleanup reports")
-            .insert(report_id.into(), entry);
+            .insert(report_id.into(), entry.into());
         let app = tauri::test::mock_app();
         let service = Arc::new(ConfirmationService::default());
         {

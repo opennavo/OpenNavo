@@ -1,14 +1,25 @@
 //! Only complete clean verdicts are reusable. Keys bind the entire file content
 //! to the running engine/signature generation; pathname/mtime alone never suffice.
 use crate::{AppError, db::Database};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 const CAPACITY: usize = 200_000;
 const TTL_MS: i64 = 7 * 86400 * 1000;
 const KEY: &str = "av_clean_content_cache_v1";
 
+struct EntriesSeq<'a>(&'a BTreeMap<String, i64>);
+impl serde::Serialize for EntriesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
 pub(super) struct CleanCache {
     entries: BTreeMap<String, i64>,
     generation: Option<String>,
+    dirty: AtomicBool,
 }
 impl CleanCache {
     pub fn load(db: &Database, now: i64) -> Self {
@@ -19,9 +30,11 @@ impl CleanCache {
             .filter(|value| value.len() <= 40 * 1024 * 1024)
             .and_then(|value| serde_json::from_str::<Vec<(String, i64)>>(&value).ok())
             .unwrap_or_default();
+        let stored_len = stored.len();
         let mut cache = Self {
             entries: BTreeMap::new(),
             generation: None,
+            dirty: AtomicBool::new(false),
         };
         for (key, at) in stored.into_iter().rev().take(CAPACITY).rev() {
             if key.len() == 129
@@ -37,6 +50,9 @@ impl CleanCache {
             }
         }
         cache
+            .dirty
+            .store(cache.entries.len() != stored_len, Ordering::Release);
+        cache
     }
     pub fn key(generation: &str, hash: &str) -> String {
         format!("{generation}:{hash}")
@@ -47,7 +63,9 @@ impl CleanCache {
             .is_some_and(|at| *at <= now && now.saturating_sub(*at) < TTL_MS)
     }
     pub fn remove(&mut self, key: &str) {
-        self.entries.remove(key);
+        if self.entries.remove(key).is_some() {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
     pub fn insert(&mut self, key: String, at: i64) {
         self.insert_bounded(key, at, CAPACITY);
@@ -57,6 +75,9 @@ impl CleanCache {
             return;
         };
         if self.generation.as_deref() != Some(generation) {
+            if !self.entries.is_empty() {
+                self.dirty.store(true, Ordering::Release);
+            }
             self.entries.clear();
             self.generation = Some(generation.to_owned());
         }
@@ -71,12 +92,19 @@ impl CleanCache {
                 return;
             }
             self.entries.pop_last();
+            self.dirty.store(true, Ordering::Release);
         }
-        self.entries.insert(key, at);
+        if self.entries.insert(key, at) != Some(at) {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
     pub fn save(&self, db: &Database) -> Result<(), AppError> {
-        let entries: Vec<_> = self.entries.iter().collect();
-        db.set_meta(KEY, &serde_json::to_string(&entries)?)
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        db.set_meta(KEY, &serde_json::to_string(&EntriesSeq(&self.entries))?)?;
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
     }
 }
 

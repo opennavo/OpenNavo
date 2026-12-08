@@ -15,7 +15,7 @@ type migrationFact struct {
 	Evidence facts.Proof `json:"evidence"`
 }
 
-func (s *PublicService) alternativeFacts(ctx context.Context, d *publicapi.PackageDetail, id int64, locale string, now time.Time) ([]map[string]any, error) {
+func (s *PublicService) alternativeFactsFromRecords(ctx context.Context, d *publicapi.PackageDetail, id int64, locale string, sourceRecords []facts.Record, now time.Time) ([]map[string]any, error) {
 	out := []map[string]any{}
 	if d.Alternatives == nil {
 		return out, nil
@@ -27,10 +27,6 @@ func (s *PublicService) alternativeFacts(ctx context.Context, d *publicapi.Packa
 	ids := map[string]int64{}
 	for _, v := range targets {
 		ids[v.Token] = v.PackageID
-	}
-	sourceRecords, err := s.Store.FactRecords(ctx, id)
-	if err != nil {
-		return nil, err
 	}
 	for _, alternative := range *d.Alternatives {
 		targetID := ids[alternative.Package.Token]
@@ -71,10 +67,7 @@ func (s *PublicService) alternativeFacts(ctx context.Context, d *publicapi.Packa
 				target.Price = &p
 			}
 		}
-		prices, err := s.priceFacts(ctx, &target, targetID, now)
-		if err != nil {
-			return nil, err
-		}
+		prices := priceFactsFromRecords(&target, records, now)
 		verifiedPrices := []facts.PriceFact{}
 		for _, p := range prices {
 			if p.Evidence.Status == "verified" {

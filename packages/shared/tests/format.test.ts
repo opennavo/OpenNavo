@@ -359,3 +359,52 @@ describe('English defaults without explicit locale', () => {
     expect(formatDuration(185)).toBe('3 min 5 s');
   });
 });
+
+describe('Bounded Intl caching', () => {
+  it('reuses cached Intl formatters across repeated calls and evicts cleanly past 128 keys', () => {
+    const RealNumberFormat = Intl.NumberFormat;
+    let instantiations = 0;
+    Intl.NumberFormat = new Proxy(RealNumberFormat, {
+      construct(target, args, newTarget) {
+        instantiations += 1;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
+    try {
+      const before = instantiations;
+      for (let index = 0; index < 200; index += 1) {
+        expect(formatPercent(index / 1000, { locale: 'de-DE', digits: 2 })).toContain('%');
+      }
+      expect(instantiations - before).toBeLessThanOrEqual(1);
+
+      // Push past MAX_CACHE (128) distinct NumberFormat keys to exercise LRU eviction.
+      const locales = ['en-US', 'zh-CN', 'ja-JP', 'es-ES', 'pt-BR', 'ru-RU', 'de-DE', 'fr-FR', 'it-IT'] as const;
+      for (const locale of locales) {
+        for (let digits = 0; digits <= 20; digits += 1) {
+          formatPercent(0.125, { locale, digits });
+        }
+      }
+      expect(formatPercent(0.5, { locale: 'de-DE', digits: 2 })).toContain('50');
+    } finally {
+      Intl.NumberFormat = RealNumberFormat;
+    }
+  });
+
+  it('guards cached() against non-positive max and trims oversized maps back to max', async () => {
+    const { cached } = await import('../src/cache');
+    const map = new Map<string, number>();
+    let calls = 0;
+    expect(cached(map, 0, 'a', () => ++calls)).toBe(1);
+    expect(cached(map, -5, 'a', () => ++calls)).toBe(2);
+    expect(cached(map, Number.NaN, 'a', () => ++calls)).toBe(3);
+    expect(map.size).toBe(0);
+
+    map.set('x', 10);
+    map.set('y', 20);
+    map.set('z', 30);
+    expect(cached(map, 2, 'w', () => 40)).toBe(40);
+    expect([...map.keys()]).toEqual(['z', 'w']);
+    expect(cached(map, 2, 'z', () => 99)).toBe(30);
+    expect([...map.keys()]).toEqual(['w', 'z']);
+  });
+});

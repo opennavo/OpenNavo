@@ -281,6 +281,7 @@ const tabs = computed(() => [
             v-for="(place, index) in visiblePlaces"
             :key="place.key"
             type="button"
+            style="content-visibility: auto; contain-intrinsic-size: auto 76px"
             class="flex min-w-0 flex-col gap-6px rounded-big border border-solid border-line-subtle bg-surface-card px-11px py-9px text-left hover:bg-surface-raised"
             @click="selected = place.key"
           >

@@ -1,6 +1,43 @@
 // Shared count/size/time/version formats (08 §12.3); all three clients must use these implementations.
 // Site locales: the website formats in ten languages; the app locales are a subset.
+import { cached } from './cache';
 import type { SiteLocale as Locale } from './types';
+
+const MAX_CACHE = 128;
+const numberFormats = new Map<string, Intl.NumberFormat>();
+const dateTimeFormats = new Map<string, Intl.DateTimeFormat>();
+const relativeTimeFormats = new Map<string, Intl.RelativeTimeFormat>();
+const listFormats = new Map<string, Intl.ListFormat>();
+
+function numberFormat(key: string, locale: Locale, options: Intl.NumberFormatOptions): Intl.NumberFormat {
+  return cached(numberFormats, MAX_CACHE, `${locale}|${key}`, () => new Intl.NumberFormat(locale, options));
+}
+
+function dateTimeFormat(key: string, locale: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  return cached(dateTimeFormats, MAX_CACHE, `${locale}|${key}`, () => new Intl.DateTimeFormat(locale, options));
+}
+
+function relativeTimeFormat(locale: Locale): Intl.RelativeTimeFormat {
+  return cached(
+    relativeTimeFormats,
+    MAX_CACHE,
+    `${locale}|auto`,
+    () => new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
+  );
+}
+
+function listFormat(locale: Locale): Intl.ListFormat {
+  return cached(
+    listFormats,
+    MAX_CACHE,
+    `${locale}|long:conjunction`,
+    () => new Intl.ListFormat(locale, { style: 'long', type: 'conjunction' })
+  );
+}
+
+function zoneKey(timeZone: string | undefined): string {
+  return timeZone === undefined ? 'local' : `tz:${timeZone}`;
+}
 
 export interface FormatOptions {
   locale?: Locale;
@@ -12,22 +49,26 @@ export interface DecimalFormatOptions extends FormatOptions {
 
 /** USD amounts: locale determines symbol position, separators, decimals. */
 export function formatCurrency(value: number, { locale = 'en-US' }: FormatOptions = {}): string {
-  return new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD' }).format(value);
+  return numberFormat('currency:USD', locale, { style: 'currency', currency: 'USD' }).format(value);
 }
 
 /** Percent input is a ratio (0.008 → 0.8%); at most digits decimals without trailing zeroes. */
 export function formatPercent(value: number, { locale = 'en-US', digits = 0 }: DecimalFormatOptions = {}): string {
-  return new Intl.NumberFormat(locale, {
+  const useGrouping = locale !== 'en-US' && locale !== 'zh-CN';
+  return numberFormat(`percent:${digits}:${String(useGrouping)}`, locale, {
     style: 'percent',
     maximumFractionDigits: digits,
-    useGrouping: locale !== 'en-US' && locale !== 'zh-CN'
+    useGrouping
   }).format(value);
 }
 
 /** Fixed decimals: preserve toFixed for Chinese/English; other locales use local decimal/group separators. */
 export function formatDecimal(value: number, { locale = 'en-US', digits = 2 }: DecimalFormatOptions = {}): string {
   if (locale === 'en-US' || locale === 'zh-CN') return value.toFixed(digits);
-  return new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
+  return numberFormat(`decimal:${digits}`, locale, {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits
+  }).format(value);
 }
 
 export interface DateFormatOptions extends FormatOptions {
@@ -65,7 +106,7 @@ const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 /** Full grouped count, e.g. 17,394. */
 export function formatCount(value: number, { locale = 'en-US' }: FormatOptions = {}): string {
   const formatter =
-    locale === 'en-US' || locale === 'zh-CN' ? integer : new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+    locale === 'en-US' || locale === 'zh-CN' ? integer : numberFormat('int', locale, { maximumFractionDigits: 0 });
   return formatter.format(Math.round(value));
 }
 
@@ -99,7 +140,8 @@ export function formatCountCompact(value: number, { locale = 'en-US' }: FormatOp
       maximumFractionDigits: 1,
       roundingMode: 'halfExpand'
     };
-    const parts = new Intl.NumberFormat(locale, options).formatToParts(value);
+    const shortFormatter = numberFormat('compact:short', locale, options);
+    const parts = shortFormatter.formatToParts(value);
     const compact = parts.some(part => part.type === 'compact');
     const integerPart = Number(
       parts
@@ -109,10 +151,10 @@ export function formatCountCompact(value: number, { locale = 'en-US' }: FormatOp
     );
     if (compact && integerPart < 1000) return parts.map(part => part.value).join('');
     if (compact && integerPart >= 1000)
-      return new Intl.NumberFormat(locale, { ...options, compactDisplay: 'long' }).format(value);
+      return numberFormat('compact:long', locale, { ...options, compactDisplay: 'long' }).format(value);
     // German short form keeps four-digit numbers grouped until one million, so 999,950
     // would read 999.950. Add the half-expand carry so it rolls over to 1 Mio.
-    if (Math.abs(value) >= 999_950) return new Intl.NumberFormat(locale, options).format(value + 50);
+    if (Math.abs(value) >= 999_950) return shortFormatter.format(value + 50);
     return parts.map(part => part.value).join('');
   }
   const units = compactUnits(locale);
@@ -143,9 +185,10 @@ export function formatBytes(bytes: number, { locale = 'en-US' }: FormatOptions =
   }
   if (locale !== 'en-US' && locale !== 'zh-CN') {
     const digits = unit > 0 && value < 9.95 ? 1 : 0;
-    return new Intl.NumberFormat(locale, {
+    const unitName = INTL_BYTE_UNITS[unit];
+    return numberFormat(`bytes:${unitName}:${digits}`, locale, {
       style: 'unit',
-      unit: INTL_BYTE_UNITS[unit],
+      unit: unitName,
       unitDisplay: 'short',
       minimumFractionDigits: digits,
       maximumFractionDigits: digits
@@ -166,9 +209,10 @@ export function formatSpeed(bytesPerSecond: number, { locale = 'en-US' }: Format
     unit += 1;
   }
   if (locale !== 'en-US' && locale !== 'zh-CN') {
-    return new Intl.NumberFormat(locale, {
+    const unitName = `${INTL_BYTE_UNITS[unit]}-per-second`;
+    return numberFormat(`speed:${unitName}`, locale, {
       style: 'unit',
-      unit: `${INTL_BYTE_UNITS[unit]}-per-second`,
+      unit: unitName,
       unitDisplay: 'short',
       minimumFractionDigits: 1,
       maximumFractionDigits: 1
@@ -188,8 +232,8 @@ interface DateParts {
 
 const EN_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-function dateParts(date: Date, timeZone?: string): DateParts {
-  const parts = new Intl.DateTimeFormat('en-US', {
+function datePartsFormatter(timeZone?: string): Intl.DateTimeFormat {
+  return dateTimeFormat(`parts:${zoneKey(timeZone)}`, 'en-US', {
     timeZone,
     year: 'numeric',
     month: 'numeric',
@@ -198,18 +242,29 @@ function dateParts(date: Date, timeZone?: string): DateParts {
     hour: 'numeric',
     minute: 'numeric',
     hourCycle: 'h23'
-  }).formatToParts(date);
-  const value: Partial<Record<Intl.DateTimeFormatPartTypes, string>> = Object.fromEntries(
-    parts.map(part => [part.type, part.value])
-  );
-  return {
-    year: Number(value.year),
-    month: Number(value.month),
-    day: Number(value.day),
-    weekday: EN_WEEKDAYS.indexOf(String(value.weekday)),
-    hour: Number(value.hour),
-    minute: Number(value.minute)
-  };
+  });
+}
+
+function parseDateParts(formatter: Intl.DateTimeFormat, date: Date): DateParts {
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let weekday = -1;
+  let hour = 0;
+  let minute = 0;
+  for (const part of formatter.formatToParts(date)) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'weekday') weekday = EN_WEEKDAYS.indexOf(part.value);
+    else if (part.type === 'hour') hour = Number(part.value);
+    else if (part.type === 'minute') minute = Number(part.value);
+  }
+  return { year, month, day, weekday, hour, minute };
+}
+
+function dateParts(date: Date, timeZone?: string): DateParts {
+  return parseDateParts(datePartsFormatter(timeZone), date);
 }
 
 const ZH_WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -228,18 +283,20 @@ export function formatDate(
     weekday = false
   }: DateFormatOptions & { weekday?: boolean } = {}
 ): string {
+  const target = new Date(input);
+  const partsFormatter = datePartsFormatter(timeZone);
+  const date = parseDateParts(partsFormatter, target);
+  const sameYear = date.year === parseDateParts(partsFormatter, now).year;
   if (locale !== 'zh-CN' && locale !== 'en-US') {
-    const year = dateParts(new Date(input), timeZone).year === dateParts(now, timeZone).year ? undefined : 'numeric';
-    return new Intl.DateTimeFormat(locale, {
+    const year = sameYear ? undefined : 'numeric';
+    return dateTimeFormat(`date:${zoneKey(timeZone)}:${String(sameYear)}:${String(weekday)}`, locale, {
       timeZone,
       month: 'short',
       day: 'numeric',
       year,
       weekday: weekday ? 'short' : undefined
-    }).format(new Date(input));
+    }).format(target);
   }
-  const date = dateParts(new Date(input), timeZone);
-  const sameYear = date.year === dateParts(now, timeZone).year;
   if (locale === 'zh-CN') {
     const text = `${sameYear ? '' : `${date.year}年`}${date.month}月${date.day}日`;
     return weekday ? `${text} · ${ZH_WEEKDAYS[date.weekday]}` : text;
@@ -280,11 +337,12 @@ export function formatRelativeTime(
   const date = new Date(input);
   const seconds = Math.floor((now.getTime() - date.getTime()) / 1000);
   if (locale !== 'zh-CN' && locale !== 'en-US') {
-    const relative = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+    const relative = relativeTimeFormat(locale);
     if (seconds < 60) return relative.format(0, 'second');
     if (seconds < 3600) return relative.format(-Math.floor(seconds / 60), 'minute');
     if (seconds < 86_400) return relative.format(-Math.floor(seconds / 3600), 'hour');
-    const days = calendarDays(dateParts(date, timeZone), dateParts(now, timeZone));
+    const partsFormatter = datePartsFormatter(timeZone);
+    const days = calendarDays(parseDateParts(partsFormatter, date), parseDateParts(partsFormatter, now));
     if (days < 7) return relative.format(-days, 'day');
     return formatDate(date, { locale, now, timeZone });
   }
@@ -298,7 +356,8 @@ export function formatRelativeTime(
     const hours = Math.floor(seconds / 3600);
     return zh ? `${hours} 小时前` : `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
   }
-  const days = calendarDays(dateParts(date, timeZone), dateParts(now, timeZone));
+  const partsFormatter = datePartsFormatter(timeZone);
+  const days = calendarDays(parseDateParts(partsFormatter, date), parseDateParts(partsFormatter, now));
   if (days <= 1) return zh ? '昨天' : 'yesterday';
   if (days < 7) return zh ? `${days} 天前` : `${days} days ago`;
   return formatDate(date, { locale, now, timeZone });
@@ -309,7 +368,7 @@ export function formatDuration(totalSeconds: number, { locale = 'en-US' }: Forma
   if (locale !== 'zh-CN' && locale !== 'en-US') {
     const seconds = Math.max(0, Math.round(totalSeconds));
     const unit = (value: number, name: 'minute' | 'second') =>
-      new Intl.NumberFormat(locale, { style: 'unit', unit: name, unitDisplay: 'short' }).format(value);
+      numberFormat(`duration:${name}`, locale, { style: 'unit', unit: name, unitDisplay: 'short' }).format(value);
     return seconds < 60
       ? unit(seconds, 'second')
       : `${unit(Math.floor(seconds / 60), 'minute')} ${unit(seconds % 60, 'second')}`;
@@ -364,7 +423,7 @@ export function formatVersionChange(from: string, to: string): string {
 
 /** Mirror latency uses localized units. */
 export function formatMilliseconds(value: number, { locale = 'en-US' }: FormatOptions = {}): string {
-  return new Intl.NumberFormat(locale, {
+  return numberFormat('ms', locale, {
     style: 'unit',
     unit: 'millisecond',
     unitDisplay: 'short',
@@ -374,5 +433,5 @@ export function formatMilliseconds(value: number, { locale = 'en-US' }: FormatOp
 
 /** Natural-language lists instead of fixed punctuation. */
 export function formatList(values: readonly string[], { locale = 'en-US' }: FormatOptions = {}): string {
-  return new Intl.ListFormat(locale, { style: 'long', type: 'conjunction' }).format(values);
+  return listFormat(locale).format(values);
 }

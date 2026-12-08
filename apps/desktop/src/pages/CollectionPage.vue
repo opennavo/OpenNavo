@@ -76,7 +76,14 @@ const entries = computed<OnCollectionEntry[]>(() =>
     href: `/package/${item.package.kind}/${item.package.token}`
   }))
 );
-const disabledOf = (token: string) => data.value?.items.find(item => item.package.token === token)?.package.disabled;
+const disabledTokens = computed(() => {
+  const set = new Set<string>();
+  for (const item of data.value?.items ?? []) {
+    if (item.package.disabled) set.add(item.package.token);
+  }
+  return set;
+});
+const disabledOf = (token: string) => disabledTokens.value.has(token);
 const confirmOpen = ref(false);
 const queueing = ref(false);
 

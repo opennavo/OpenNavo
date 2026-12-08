@@ -70,36 +70,39 @@ pub fn list() -> Result<Vec<WebApp>, AppError> {
 pub async fn create(input: CreateWebApp) -> Result<WebApp, AppError> {
     let name = sanitize_name(&input.name)?;
     let url = validate_url(&input.url)?;
-    let helper = helper_path()?;
+    let helper = crate::blocking(helper_path).await?;
     let fetched = tokio::time::timeout(Duration::from_secs(8), site_icon(&url))
         .await
         .ok()
         .flatten();
-    let icon = match fetched {
-        Some(image) if image.width() >= 64 && image.height() >= 64 => {
-            render_site_icon(&helper, &image)
-                .or_else(|_| letter_icon(&helper, &name, url.as_str()))?
+    let url_str = url.to_string();
+    crate::blocking(move || {
+        let icon = match fetched {
+            Some(image) if image.width() >= 64 && image.height() >= 64 => {
+                render_site_icon(&helper, &image)
+                    .or_else(|_| letter_icon(&helper, &name, &url_str))?
+            }
+            _ => letter_icon(&helper, &name, &url_str)?,
+        };
+        let app = build_bundle(
+            &applications_dir()?,
+            &helper,
+            &name,
+            &url_str,
+            Some(&icon),
+            Utc::now(),
+        )?;
+        if let Err(error) = sign_bundle(Path::new(&app.path)) {
+            let _ = std::fs::remove_dir_all(&app.path);
+            return Err(error);
         }
-        _ => letter_icon(&helper, &name, url.as_str())?,
-    };
-    let app = build_bundle(
-        &applications_dir()?,
-        &helper,
-        &name,
-        url.as_str(),
-        Some(&icon),
-        Utc::now(),
-    )?;
-    if let Err(error) = sign_bundle(Path::new(&app.path)) {
-        let _ = std::fs::remove_dir_all(&app.path);
-        return Err(error);
-    }
-    Ok(app)
+        Ok(app)
+    })
+    .await
 }
 
 pub fn delete(id: &str) -> Result<(), AppError> {
-    let app = find(id)?;
-    let path = PathBuf::from(&app.path);
+    let path = find_path(id)?;
     let trash = home_dir()?.join(".Trash");
     std::fs::create_dir_all(&trash).map_err(io_error)?;
     let filename = path
@@ -114,23 +117,20 @@ pub fn delete(id: &str) -> Result<(), AppError> {
 }
 
 pub fn open(id: &str) -> Result<(), AppError> {
-    let app = find(id)?;
-    run_open(&[Path::new(&app.path).as_os_str()], "E_WEBAPP_OPEN_FAILED")
+    let path = find_path(id)?;
+    run_open(&[path.as_os_str()], "E_WEBAPP_OPEN_FAILED")
 }
 
 pub fn reveal(id: &str) -> Result<(), AppError> {
-    let app = find(id)?;
+    let path = find_path(id)?;
     run_open(
-        &[OsStr::new("-R"), Path::new(&app.path).as_os_str()],
+        &[OsStr::new("-R"), path.as_os_str()],
         "E_WEBAPP_OPEN_FAILED",
     )
 }
 
-fn find(id: &str) -> Result<WebApp, AppError> {
-    list()?
-        .into_iter()
-        .find(|app| app.id == id)
-        .ok_or_else(|| AppError::new("E_WEBAPP_NOT_FOUND", "webapp_not_found"))
+fn find_path(id: &str) -> Result<PathBuf, AppError> {
+    find_path_at(&applications_dir()?, id)
 }
 
 fn home_dir() -> Result<PathBuf, AppError> {
@@ -461,12 +461,17 @@ async fn fetch_text(client: &reqwest::Client, url: &reqwest::Url, limit: usize) 
 
 async fn fetch_image(client: &reqwest::Client, url: &reqwest::Url) -> Option<RgbaImage> {
     let bytes = fetch_bytes(client, url, IMAGE_LIMIT).await?;
-    let image = image::load_from_memory(&bytes).ok()?;
-    if image.width() > 4096 || image.height() > 4096 {
-        return None;
-    }
-    let image = image.to_rgba8();
-    (image.width().min(image.height()) >= 32).then_some(image)
+    tokio::task::spawn_blocking(move || {
+        let image = image::load_from_memory(&bytes).ok()?;
+        if image.width() > 4096 || image.height() > 4096 {
+            return None;
+        }
+        let image = image.to_rgba8();
+        (image.width().min(image.height()) >= 32).then_some(image)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn fetch_bytes(
@@ -996,6 +1001,33 @@ fn run_open(arguments: &[&OsStr], code: &str) -> Result<(), AppError> {
     }
     Err(AppError::new(code, "webapp_open_failed")
         .with_detail(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
+}
+
+fn find_path_at(directory: &Path, id: &str) -> Result<PathBuf, AppError> {
+    if !directory.is_dir() {
+        return Err(AppError::new("E_WEBAPP_NOT_FOUND", "webapp_not_found"));
+    }
+    for entry in std::fs::read_dir(directory).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        if !entry.file_type().map_err(io_error)?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(OsStr::to_str) != Some("app") {
+            continue;
+        }
+        let config_path = path.join("Contents/Resources").join(CONFIG_NAME);
+        let Ok(bytes) = std::fs::read(&config_path) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_slice::<RuntimeConfig>(&bytes) else {
+            continue;
+        };
+        if config.marker == MARKER && config.id == id {
+            return Ok(path);
+        }
+    }
+    Err(AppError::new("E_WEBAPP_NOT_FOUND", "webapp_not_found"))
 }
 
 fn list_at(directory: &Path) -> Result<Vec<WebApp>, AppError> {

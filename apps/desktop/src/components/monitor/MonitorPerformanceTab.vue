@@ -42,11 +42,30 @@ const names = useMonitorNames();
 const cpuMode = ref<'overview' | 'cores'>('overview');
 const hoverHit = ref<CanvasHoverHit | null>(null);
 const chartBoxRef = ref<HTMLElement | null>(null);
+const chartBoxWidth = ref(0);
+let chartBoxObserver: ResizeObserver | null = null;
+
+watch(
+  chartBoxRef,
+  el => {
+    chartBoxObserver?.disconnect();
+    chartBoxObserver = null;
+    if (!el || typeof ResizeObserver === 'undefined') {
+      chartBoxWidth.value = 0;
+      return;
+    }
+    chartBoxObserver = new ResizeObserver(entries => {
+      chartBoxWidth.value = entries[0]?.contentRect.width ?? 0;
+    });
+    chartBoxObserver.observe(el);
+  },
+  { flush: 'post' }
+);
 
 const tooltipStyle = computed(() => {
   const hit = hoverHit.value;
   if (!hit) return undefined;
-  const boxW = chartBoxRef.value?.clientWidth ?? 600;
+  const boxW = chartBoxWidth.value > 0 ? chartBoxWidth.value : 360;
   const left = hit.x + 188 > boxW ? Math.max(10, hit.x - 176) : Math.max(10, hit.x + 12);
   return {
     left: `${left}px`,
@@ -80,7 +99,11 @@ watch(
   },
   { immediate: true }
 );
-onBeforeUnmount(() => void store.unsubscribe('detail'));
+onBeforeUnmount(() => {
+  chartBoxObserver?.disconnect();
+  chartBoxObserver = null;
+  void store.unsubscribe('detail');
+});
 
 const uptime = computed(() =>
   sys.value ? f.span(Math.max(0, ((s.value?.at ?? Date.now()) - sys.value.bootedAt) / 1000)) : NONE
@@ -163,29 +186,39 @@ function railSub(mod: DisplayModule): string {
   }
 }
 
-function railSeries(mod: DisplayModule): { values: (number | null)[]; max?: number } {
-  switch (mod) {
-    case 'cpu':
-      return { values: store.series(e => e.cpu.usage), max: 1 };
-    case 'gpu':
-      return { values: store.series(e => e.gpu?.usage), max: 1 };
-    case 'memory':
-      return {
-        values: store.series(e => (e.memory.totalBytes > 0 ? e.memory.usedBytes / e.memory.totalBytes : 0)),
-        max: 1
-      };
-    case 'disk':
-      return { values: store.series(e => e.disk.readBytesPerSec + e.disk.writeBytesPerSec) };
-    case 'network':
-      return { values: store.series(e => e.network.downBytesPerSec + e.network.upBytesPerSec) };
-    case 'battery':
-      return { values: store.series(e => e.battery?.percent), max: 1 };
-    case 'sensors':
-      return {
-        values: store.series(e => (e.sensors?.length ? Math.max(...e.sensors.map(r => r.celsius)) : null)),
-        max: 100
-      };
+function maxSeriesPeak(floor: number, a: readonly (number | null)[], b?: readonly (number | null)[]): number {
+  let peak = floor;
+  for (let i = 0; i < a.length; i += 1) {
+    const v = a[i];
+    if (v != null && v > peak) peak = v;
   }
+  if (b) {
+    for (let i = 0; i < b.length; i += 1) {
+      const v = b[i];
+      if (v != null && v > peak) peak = v;
+    }
+  }
+  return peak;
+}
+
+const railSeriesByModule = computed<Record<DisplayModule, { values: (number | null)[]; max?: number }>>(() => ({
+  cpu: { values: store.series(e => e.cpu.usage), max: 1 },
+  gpu: { values: store.series(e => e.gpu?.usage), max: 1 },
+  memory: {
+    values: store.series(e => (e.memory.totalBytes > 0 ? e.memory.usedBytes / e.memory.totalBytes : 0)),
+    max: 1
+  },
+  disk: { values: store.series(e => e.disk.readBytesPerSec + e.disk.writeBytesPerSec) },
+  network: { values: store.series(e => e.network.downBytesPerSec + e.network.upBytesPerSec) },
+  battery: { values: store.series(e => e.battery?.percent), max: 1 },
+  sensors: {
+    values: store.series(e => (e.sensors?.length ? Math.max(...e.sensors.map(r => r.celsius)) : null)),
+    max: 100
+  }
+}));
+
+function railSeries(mod: DisplayModule): { values: (number | null)[]; max?: number } {
+  return railSeriesByModule.value[mod];
 }
 
 const mainChart = computed(() => {
@@ -254,7 +287,7 @@ const mainChart = computed(() => {
         e => e.disk.writeBytesPerSec,
         p => p.diskWrite
       );
-      const peak = Math.max(10 * 1e6, ...read.map(v => v ?? 0), ...write.map(v => v ?? 0)) * 1.15;
+      const peak = maxSeriesPeak(10 * 1e6, read, write) * 1.15;
       return {
         values: read,
         secondary: write,
@@ -277,7 +310,7 @@ const mainChart = computed(() => {
         e => e.network.upBytesPerSec,
         p => p.netUp
       );
-      const peak = Math.max(2 * 1e6, ...down.map(v => v ?? 0), ...up.map(v => v ?? 0)) * 1.15;
+      const peak = maxSeriesPeak(2 * 1e6, down, up) * 1.15;
       return {
         values: down,
         secondary: up,

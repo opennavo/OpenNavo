@@ -52,6 +52,16 @@ func TestPatternLiteralEscapesGlobMetacharacters(t *testing.T) {
 	require.Equal(t, "visual-studio-code", PatternLiteral("visual-studio-code"))
 	require.Equal(t, `a\*b\?c\[d\]e\\f`, PatternLiteral(`a*b?c[d]e\f`))
 	require.Equal(t, "c:rel:c5:", ReleaseTimelinePrefix)
+	patterns := PackagePatterns("cask", "visual-studio-code")
+	require.Equal(t, []string{
+		"c:pkg:c5:cask:visual-studio-code:*",
+		"c:rel:c5:cask:visual-studio-code:*",
+		"c:dep:*:cask:visual-studio-code:*",
+		"c:related:*:cask:visual-studio-code:*",
+	}, patterns)
+	for _, p := range patterns {
+		require.True(t, validPattern(p), p)
+	}
 }
 
 // limitedBackend mirrors the Redis backend's 512 KiB entry limit.

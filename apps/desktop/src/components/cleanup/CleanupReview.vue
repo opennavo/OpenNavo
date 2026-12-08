@@ -138,7 +138,7 @@ async function run() {
 
   <div class="sticky bottom-12px z-sticky mt-14px">
     <div
-      class="flex items-center gap-12px rounded-big border border-solid border-line-default bg-component-toast-bg py-10px pl-16px pr-10px shadow-toast backdrop-blur-[20px]"
+      class="flex items-center gap-12px rounded-big border border-solid border-line-default bg-component-toast-bg py-10px pl-16px pr-10px shadow-toast backdrop-blur-8px"
       role="region"
       :aria-label="t('cleanup.title')"
     >

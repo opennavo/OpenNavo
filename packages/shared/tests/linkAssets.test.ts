@@ -100,4 +100,24 @@ describe('selectAssets', () => {
     expect(selectAssets([asset('Lumen-x64.dmg', 'x86_64')], 'arm64')).toMatchObject({ narrowed: false });
     expect(selectAssets([], 'arm64')).toEqual({ main: [], rest: [], narrowed: false });
   });
+
+  it('Precomputes asset rank once per sorted asset instead of re-evaluating inside sort comparators', () => {
+    let nameReads = 0;
+    const many = Array.from({ length: 40 }, (_, index) => {
+      const fileName = `App-${String(40 - index).padStart(2, '0')}-macOS.zip`;
+      return {
+        get name() {
+          nameReads += 1;
+          return fileName;
+        },
+        arch: (index % 2 === 0 ? 'arm64' : 'x86_64') as LinkAssetInfo['arch'],
+        format: 'zip'
+      };
+    });
+    const picked = selectAssets(many, 'arm64');
+    expect(picked.main).toHaveLength(20);
+    expect(picked.rest).toHaveLength(20);
+    // Filter + precomputed rank + tie-free rank/name sort stays linear rather than O(N log N) regex re-evaluation.
+    expect(nameReads).toBeLessThan(400);
+  });
 });

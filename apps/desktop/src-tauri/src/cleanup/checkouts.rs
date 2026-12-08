@@ -660,6 +660,13 @@ pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String
         Some(bytes)
     });
     let deadline = Instant::now() + timeout;
+    let mut poll_index = 0usize;
+    const POLL_BACKOFF: [Duration; 4] = [
+        Duration::from_micros(250),
+        Duration::from_millis(1),
+        Duration::from_millis(3),
+        Duration::from_millis(10),
+    ];
     let result = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -669,15 +676,23 @@ pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String
                     Err(GitError::Failed)
                 };
             }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            state => {
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(GitError::Timeout);
+                }
+                let sleep_for = POLL_BACKOFF[poll_index].min(remaining);
+                if poll_index + 1 < POLL_BACKOFF.len() {
+                    poll_index += 1;
+                }
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(if state.is_ok() {
-                    GitError::Timeout
-                } else {
-                    GitError::Failed
-                });
+                break Err(GitError::Failed);
             }
         }
     };

@@ -2,8 +2,13 @@ import { createToastQueue } from '@opennavo/ui';
 import type { OnToastInput, ToastQueue } from '@opennavo/ui';
 
 // The client has one window instance and a global toast queue, rendered by the shell's OnToastRegion.
-const queue = createToastQueue();
 const actions = new Map<string, () => void>();
+const queue = createToastQueue({
+  max: 50,
+  onEvict(id) {
+    actions.delete(id);
+  }
+});
 
 export interface DesktopToasts extends ToastQueue {
   /** Toast with an action button such as Undo; the handler runs at most once and closes the toast. */

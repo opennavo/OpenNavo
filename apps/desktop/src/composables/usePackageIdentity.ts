@@ -39,7 +39,7 @@ export function usePackageIdentity() {
     const adamId = Number(token);
     const record = mas.peek(adamId);
     const installed = mas.installedFor(adamId);
-    const local = installed ? localApps.items.find(app => app.path === installed.path) : undefined;
+    const local = installed ? localApps.findByPath(installed.path) : undefined;
     const name = record?.name ?? installed?.name ?? fallback ?? token;
     return {
       name,
@@ -80,10 +80,11 @@ export function usePackageIdentity() {
       if (app) return localApp(app).icon;
     }
     const entry = names.lookup(kind, token);
+    const name = entry ? pick(entry.displayName, entry.name, entry.sourceLocale) : (fallback ?? token);
     return {
       kind,
       token,
-      name: displayName(kind, token, fallback),
+      name,
       src: entry?.iconUrl ?? null,
       accent: entry?.accentColor ?? null
     };

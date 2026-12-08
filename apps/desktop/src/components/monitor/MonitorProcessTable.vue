@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import { cachedFileSrc } from '@/stores/localApps';
 import { OnAppIcon, OnButton, OnChip, OnConfirm, OnIcon } from '@opennavo/ui';
 import type { ProcessInfo, ProcessKind } from '@/ipc/bindings';
 import { usePackageState } from '@/composables/usePackageState';
@@ -39,7 +39,7 @@ const emit = defineEmits<{
   jumpConnections: [jump: { query: string; pids: number[] }];
 }>();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const store = useMonitorStore();
 const toasts = useToasts();
 const f = useMonitorFormat();
@@ -148,12 +148,44 @@ function matchesQuery(p: ProcessInfo, q: string): boolean {
   );
 }
 
-/** Child member processes for a merged app group, matched via `groupKey`. */
-function membersOf(group: ProcessInfo): ProcessInfo[] {
-  if (group.count <= 1) return [];
-  const key = group.groupKey;
-  if (!key) return [];
-  return rawProcesses.value.filter(p => p.groupKey === key && p.pid !== group.pid).sort(compareProc);
+const EMPTY_PROCESSES: readonly ProcessInfo[] = [];
+
+/** Single O(N) grouping pass over raw processes so multi-process app expansion never scans all processes per row. */
+const rawByGroupKey = computed(() => {
+  const map = new Map<string, ProcessInfo[]>();
+  for (const p of rawProcesses.value) {
+    const key = p.groupKey;
+    if (!key) continue;
+    const bucket = map.get(key);
+    if (bucket) bucket.push(p);
+    else map.set(key, [p]);
+  }
+  return map;
+});
+
+const membersByLeaderPid = computed(() => {
+  void props.sortKey;
+  void props.sortDir;
+  const byKey = rawByGroupKey.value;
+  const map = new Map<number, ProcessInfo[]>();
+  for (const group of groupedProcesses.value) {
+    if (group.count <= 1 || !group.groupKey) continue;
+    const all = byKey.get(group.groupKey);
+    if (!all || all.length <= 1) continue;
+    const children: ProcessInfo[] = [];
+    for (const p of all) {
+      if (p.pid !== group.pid) children.push(p);
+    }
+    if (children.length > 1) children.sort(compareProc);
+    if (children.length > 0) map.set(group.pid, children);
+  }
+  return map;
+});
+
+/** Child member processes for a merged app group, matched via `groupKey` in O(1). */
+function membersOf(group: ProcessInfo): readonly ProcessInfo[] {
+  if (group.count <= 1 || !group.groupKey) return EMPTY_PROCESSES;
+  return membersByLeaderPid.value.get(group.pid) ?? EMPTY_PROCESSES;
 }
 
 function orderList(items: ProcessInfo[]): ProcessInfo[] {
@@ -275,13 +307,167 @@ const flatRows = computed<ProcessInfo[]>(() => {
   return orderList(filtered);
 });
 
-const hasAnyRows = computed(() =>
-  props.viewMode === 'app'
-    ? appSections.value.length > 0
-    : props.viewMode === 'tree'
-      ? treeRows.value.length > 0
-      : flatRows.value.length > 0
-);
+type VisibleProcessRow =
+  | { kind: 'section'; key: string; section: GroupSection; expanded: boolean }
+  | { kind: 'app-proc'; key: string; proc: ProcessInfo; hasMembers: boolean; expanded: boolean }
+  | { kind: 'app-child'; key: string; proc: ProcessInfo }
+  | { kind: 'tree-proc'; key: string; proc: ProcessInfo; depth: number }
+  | { kind: 'flat-proc'; key: string; proc: ProcessInfo };
+
+function processRowMemo(row: VisibleProcessRow): unknown[] {
+  if (row.kind === 'section') {
+    return [
+      row.kind,
+      row.expanded,
+      row.section.title,
+      row.section.items.length,
+      row.section.sumCpu,
+      row.section.sumMem,
+      row.section.sumDiskR,
+      row.section.sumDiskW,
+      row.section.sumNet,
+      locale.value
+    ];
+  }
+  const p = row.proc;
+  const sel = props.selectedPid === p.pid;
+  if (row.kind === 'app-proc') {
+    return [
+      row.kind,
+      p.name,
+      p.cpu,
+      p.memoryBytes,
+      p.diskReadBytesPerSec,
+      p.diskWriteBytesPerSec,
+      p.netDownBytesPerSec,
+      p.netUpBytesPerSec,
+      p.count,
+      p.kind,
+      p.isSelf,
+      p.iconPath,
+      p.bundleId,
+      p.quittable,
+      p.executablePath,
+      row.hasMembers,
+      row.expanded,
+      sel,
+      cores.value,
+      locale.value
+    ];
+  }
+  if (row.kind === 'tree-proc') {
+    return [
+      row.kind,
+      p.name,
+      p.cpu,
+      p.memoryBytes,
+      p.diskReadBytesPerSec,
+      p.diskWriteBytesPerSec,
+      p.netDownBytesPerSec,
+      p.netUpBytesPerSec,
+      p.kind,
+      p.isSelf,
+      p.iconPath,
+      p.bundleId,
+      p.quittable,
+      p.executablePath,
+      row.depth,
+      sel,
+      cores.value,
+      locale.value
+    ];
+  }
+  return [
+    row.kind,
+    p.name,
+    p.cpu,
+    p.memoryBytes,
+    p.diskReadBytesPerSec,
+    p.diskWriteBytesPerSec,
+    p.netDownBytesPerSec,
+    p.netUpBytesPerSec,
+    p.kind,
+    p.isSelf,
+    p.iconPath,
+    p.bundleId,
+    p.quittable,
+    p.executablePath,
+    sel,
+    cores.value,
+    locale.value
+  ];
+}
+
+const VIRTUAL_ROW_THRESHOLD = 80;
+const VIRTUAL_ROW_HEIGHT = 33;
+const VIRTUAL_OVERSCAN = 12;
+
+const scrollContainerRef = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(0);
+let scrollResizeObserver: ResizeObserver | null = null;
+
+function onTableScroll(event: Event) {
+  scrollTop.value = (event.currentTarget as HTMLElement).scrollTop;
+}
+
+const visibleRows = computed<VisibleProcessRow[]>(() => {
+  if (props.viewMode === 'app') {
+    const q = query.value;
+    const out: VisibleProcessRow[] = [];
+    for (const section of appSections.value) {
+      const secExpanded = Boolean(expandedGroups.value[section.kind] || q);
+      out.push({ kind: 'section', key: `sec:${section.kind}`, section, expanded: secExpanded });
+      if (!secExpanded) continue;
+      for (const proc of section.items) {
+        const members = membersOf(proc);
+        const hasMembers = members.length > 0;
+        const expanded = hasMembers && isAppExpanded(proc);
+        out.push({ kind: 'app-proc', key: `ap:${proc.pid}`, proc, hasMembers, expanded });
+        if (expanded) {
+          for (const child of members) {
+            out.push({ kind: 'app-child', key: `ac:${child.pid}`, proc: child });
+          }
+        }
+      }
+    }
+    return out;
+  }
+  if (props.viewMode === 'tree') {
+    return treeRows.value.map(row => ({
+      kind: 'tree-proc' as const,
+      key: `tp:${row.proc.pid}`,
+      proc: row.proc,
+      depth: row.depth
+    }));
+  }
+  return flatRows.value.map(proc => ({
+    kind: 'flat-proc' as const,
+    key: `fp:${proc.pid}`,
+    proc
+  }));
+});
+
+const hasAnyRows = computed(() => visibleRows.value.length > 0);
+
+const virtualWindow = computed(() => {
+  const rows = visibleRows.value;
+  const total = rows.length;
+  if (total <= VIRTUAL_ROW_THRESHOLD) {
+    return { rows, topPad: 0, bottomPad: 0 };
+  }
+  const vh = viewportHeight.value > 0 ? viewportHeight.value : 640;
+  const maxScrollTop = Math.max(0, total * VIRTUAL_ROW_HEIGHT - vh);
+  const effectiveScrollTop = Math.min(scrollTop.value, maxScrollTop);
+  const start = Math.max(0, Math.floor(effectiveScrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+  const count = Math.ceil(vh / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN * 2;
+  const end = Math.min(total, start + count);
+  return {
+    rows: rows.slice(start, end),
+    topPad: start * VIRTUAL_ROW_HEIGHT,
+    bottomPad: Math.max(0, (total - end) * VIRTUAL_ROW_HEIGHT)
+  };
+});
 
 const headerTotals = computed(() => {
   const s = store.sample;
@@ -312,26 +498,27 @@ const selectedProc = computed<ProcessInfo | null>(() => {
   );
 });
 
-/** Derive 40-sample per-process CPU & memory history from the in-memory ring buffer. */
+/** Derive 40-sample per-process CPU & memory history from the in-memory ring buffer in a single pass. */
 const selectedProcSeries = computed(() => {
   const proc = selectedProc.value;
   if (!proc) return { cpu: [] as (number | null)[], mem: [] as (number | null)[] };
-  const recent = store.history.slice(-40);
+  const hist = store.history;
+  const start = Math.max(0, hist.length - 40);
+  const len = hist.length - start;
   const useGroup = proc.count > 1;
   const match = (list: ProcessInfo[] | null | undefined) =>
     useGroup
       ? (list?.find(p => p.pid === proc.pid || (proc.groupKey && p.groupKey === proc.groupKey)) ?? null)
       : (list?.find(p => p.pid === proc.pid) ?? null);
-  return {
-    cpu: recent.map(sample => {
-      const hit = useGroup ? (match(sample.processGroups) ?? match(sample.processes)) : match(sample.processes);
-      return hit ? hit.cpu : null;
-    }),
-    mem: recent.map(sample => {
-      const hit = useGroup ? (match(sample.processGroups) ?? match(sample.processes)) : match(sample.processes);
-      return hit ? hit.memoryBytes : null;
-    })
-  };
+  const cpu: (number | null)[] = [];
+  const mem: (number | null)[] = [];
+  for (let i = 0; i < len; i += 1) {
+    const sample = hist[start + i]!;
+    const hit = useGroup ? (match(sample.processGroups) ?? match(sample.processes)) : match(sample.processes);
+    cpu.push(hit ? hit.cpu : null);
+    mem.push(hit ? hit.memoryBytes : null);
+  }
+  return { cpu, mem };
 });
 
 const selectedProcConnsCount = computed(() => {
@@ -362,7 +549,7 @@ const primaryVolume = computed(() => {
 });
 
 function iconSrc(p: ProcessInfo) {
-  return p.iconPath && isTauri() ? convertFileSrc(p.iconPath) : null;
+  return cachedFileSrc(p.iconPath);
 }
 
 function cpuTooltip(p: ProcessInfo) {
@@ -499,10 +686,23 @@ function onWindowKeydown(event: KeyboardEvent) {
 onMounted(() => {
   window.addEventListener('click', closeContextMenu);
   window.addEventListener('keydown', onWindowKeydown);
+  const scroller = scrollContainerRef.value;
+  if (scroller) {
+    scroller.addEventListener('scroll', onTableScroll, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      scrollResizeObserver = new ResizeObserver(entries => {
+        viewportHeight.value = entries[0]?.contentRect.height ?? 0;
+      });
+      scrollResizeObserver.observe(scroller);
+    }
+  }
 });
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeContextMenu);
   window.removeEventListener('keydown', onWindowKeydown);
+  scrollContainerRef.value?.removeEventListener('scroll', onTableScroll);
+  scrollResizeObserver?.disconnect();
+  scrollResizeObserver = null;
 });
 
 watch(
@@ -541,7 +741,12 @@ watch(
     <div
       class="flex min-w-0 flex-1 flex-col overflow-hidden rounded-panel border border-solid border-line-subtle bg-surface-card"
     >
-      <div class="min-h-0 flex-1 overflow-auto" @mouseenter="hoverFrozen = true" @mouseleave="hoverFrozen = false">
+      <div
+        ref="scrollContainerRef"
+        class="min-h-0 flex-1 overflow-auto"
+        @mouseenter="hoverFrozen = true"
+        @mouseleave="hoverFrozen = false"
+      >
         <table class="w-full table-fixed border-collapse">
           <colgroup>
             <col style="width: 35%" />
@@ -665,200 +870,187 @@ watch(
           </thead>
 
           <tbody>
-            <!-- View 1: App Grouped -->
-            <template v-if="viewMode === 'app'">
-              <template v-for="section in appSections" :key="section.kind">
-                <tr
-                  class="cursor-pointer border-b border-b-solid border-line-subtle text-12px font-600 text-ink-secondary"
-                  :class="section.rowClass"
-                  @click="toggleGroup(section.kind)"
-                >
-                  <td class="h-31px pl-12px pr-10px">
-                    <div class="flex items-center gap-7px">
-                      <span class="w-12px text-center text-11px">{{
-                        expandedGroups[section.kind] || query ? '▾' : '▸'
-                      }}</span>
-                      <i class="block h-7px w-7px shrink-0 rounded-[2px]" :style="{ background: section.dot }" />
-                      <span class="truncate">{{ section.title }}</span>
-                      <span
-                        class="rounded-full bg-surface-raised px-6px text-10.5px leading-16px tabular-nums text-ink-secondary"
-                      >
-                        {{ section.items.length }}
-                      </span>
-                    </div>
-                  </td>
-                  <td class="h-31px px-10px" />
-                  <td class="h-31px px-10px text-right tabular-nums">{{ f.percent(section.sumCpu) }}</td>
-                  <td class="h-31px px-10px text-right tabular-nums">{{ f.bytes(section.sumMem) }}</td>
-                  <td class="h-31px px-10px text-right tabular-nums">{{ fmtSpeedOrDash(section.sumDiskR) }}</td>
-                  <td class="h-31px px-10px text-right tabular-nums">{{ fmtSpeedOrDash(section.sumDiskW) }}</td>
-                  <td class="h-31px px-10px text-right tabular-nums">{{ fmtSpeedOrDash(section.sumNet) }}</td>
-                </tr>
+            <tr v-if="virtualWindow.topPad > 0" aria-hidden="true">
+              <td colspan="7" class="border-0 p-0" :style="{ height: `${virtualWindow.topPad}px` }" />
+            </tr>
 
-                <template v-if="expandedGroups[section.kind] || query">
-                  <template v-for="proc in section.items" :key="proc.pid">
-                    <tr
-                      class="on-mon-proc-row cursor-pointer text-12.5px transition-colors"
-                      :class="{ 'on-mon-selected': selectedPid === proc.pid }"
-                      :data-pid="proc.pid"
-                      @click="selectRow(proc)"
-                      @contextmenu="openContextMenu($event, proc)"
+            <tr
+              v-for="row in virtualWindow.rows"
+              :key="row.key"
+              v-memo="processRowMemo(row)"
+              :class="
+                row.kind === 'section'
+                  ? [
+                      'cursor-pointer border-b border-b-solid border-line-subtle text-12px font-600 text-ink-secondary',
+                      row.section.rowClass
+                    ]
+                  : [
+                      row.kind === 'app-child'
+                        ? 'on-mon-proc-row cursor-pointer text-12px transition-colors'
+                        : 'on-mon-proc-row cursor-pointer text-12.5px transition-colors',
+                      { 'on-mon-selected': selectedPid === row.proc.pid }
+                    ]
+              "
+              :data-pid="row.kind === 'section' ? undefined : row.proc.pid"
+              @click="row.kind === 'section' ? toggleGroup(row.section.kind) : selectRow(row.proc)"
+              @contextmenu="row.kind === 'section' ? undefined : openContextMenu($event, row.proc)"
+            >
+              <!-- App Grouped Section Header -->
+              <template v-if="row.kind === 'section'">
+                <td class="h-31px pl-12px pr-10px">
+                  <div class="flex items-center gap-7px">
+                    <span class="w-12px text-center text-11px">{{ row.expanded ? '▾' : '▸' }}</span>
+                    <i class="block h-7px w-7px shrink-0 rounded-[2px]" :style="{ background: row.section.dot }" />
+                    <span class="truncate">{{ row.section.title }}</span>
+                    <span
+                      class="rounded-full bg-surface-raised px-6px text-10.5px leading-16px tabular-nums text-ink-secondary"
                     >
-                      <td class="h-34px overflow-hidden text-ellipsis whitespace-nowrap pl-12px pr-10px">
-                        <div class="flex min-w-0 items-center gap-7px">
-                          <button
-                            v-if="membersOf(proc).length"
-                            type="button"
-                            class="inline-flex h-16px w-16px shrink-0 cursor-pointer items-center justify-center rounded-[4px] border-none bg-transparent p-0 text-11px text-ink-tertiary hover:bg-surface-raised hover:text-ink-primary"
-                            :aria-label="t('monitor.table.toggleChildren')"
-                            @click.stop="toggleAppExpand(proc)"
-                          >
-                            {{ isAppExpanded(proc) ? '▾' : '▸' }}
-                          </button>
-                          <span v-else class="w-16px shrink-0" />
-                          <OnAppIcon
-                            kind="cask"
-                            :token="proc.bundleId ?? proc.name"
-                            :name="proc.name"
-                            :src="iconSrc(proc)"
-                            :size="20"
-                          />
-                          <span class="truncate font-500 text-ink-primary">{{ proc.name }}</span>
-                          <span
-                            v-if="proc.count > 1"
-                            class="shrink-0 rounded-[5px] bg-surface-chip px-5px text-10.5px leading-16px tabular-nums text-ink-secondary"
-                          >
-                            ×{{ proc.count }}
-                          </span>
-                          <span
-                            v-if="proc.isSelf"
-                            class="shrink-0 rounded-[4px] bg-accent-coral-subtle px-5px text-10px leading-16px text-ink-accent"
-                          >
-                            {{ t('monitor.processes.self') }}
-                          </span>
-                          <span
-                            v-else-if="proc.kind === 'system'"
-                            class="shrink-0 rounded-[4px] bg-surface-chip px-5px text-10px leading-16px text-ink-tertiary"
-                          >
-                            {{ t('monitor.processes.system') }}
-                          </span>
-                        </div>
-                      </td>
-                      <td class="h-34px px-10px text-right font-mono text-11.5px tabular-nums text-ink-tertiary">
-                        {{ proc.count > 1 ? '' : proc.pid }}
-                      </td>
-                      <td
-                        class="h-34px whitespace-nowrap px-10px text-right tabular-nums"
-                        :class="[
-                          proc.cpu >= 0.005 ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                          heatClass(heatTier(proc.cpu, 0.04, 0.08, 0.18, 0.35))
-                        ]"
-                      >
-                        <span :title="cpuTooltip(proc)">
-                          {{ f.percent(proc.cpu)
-                          }}<span v-if="coresText(proc)" class="ml-4px text-10.5px font-400 text-ink-tertiary">{{
-                            coresText(proc)
-                          }}</span>
-                        </span>
-                      </td>
-                      <td
-                        class="h-34px px-10px text-right tabular-nums"
-                        :class="[
-                          proc.memoryBytes >= 0.5 * GB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                          heatClass(heatTier(proc.memoryBytes, 1 * GB, 2 * GB, 3.5 * GB, 5.5 * GB))
-                        ]"
-                      >
-                        {{ f.bytes(proc.memoryBytes) }}
-                      </td>
-                      <td
-                        class="h-34px px-10px text-right tabular-nums"
-                        :class="[
-                          (proc.diskReadBytesPerSec ?? 0) >= MB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                          heatClass(heatTier(proc.diskReadBytesPerSec, 2 * MB, 6 * MB, 15 * MB, 30 * MB))
-                        ]"
-                      >
-                        {{ fmtSpeedOrDash(proc.diskReadBytesPerSec) }}
-                      </td>
-                      <td
-                        class="h-34px px-10px text-right tabular-nums"
-                        :class="[
-                          (proc.diskWriteBytesPerSec ?? 0) >= MB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                          heatClass(heatTier(proc.diskWriteBytesPerSec, 1.5 * MB, 4 * MB, 12 * MB, 25 * MB))
-                        ]"
-                      >
-                        {{ fmtSpeedOrDash(proc.diskWriteBytesPerSec) }}
-                      </td>
-                      <td
-                        class="h-34px px-10px text-right tabular-nums"
-                        :class="[
-                          (netTotalOf(proc) ?? 0) >= 0.5 * MB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                          heatClass(heatTier(netTotalOf(proc), 2 * MB, 6 * MB, 12 * MB, 24 * MB))
-                        ]"
-                      >
-                        {{ fmtSpeedOrDash(netTotalOf(proc)) }}
-                      </td>
-                    </tr>
-
-                    <!-- Expanded helper member rows -->
-                    <template v-if="membersOf(proc).length && isAppExpanded(proc)">
-                      <tr
-                        v-for="child in membersOf(proc)"
-                        :key="child.pid"
-                        class="on-mon-proc-row cursor-pointer text-12px transition-colors"
-                        :class="{ 'on-mon-selected': selectedPid === child.pid }"
-                        :data-pid="child.pid"
-                        @click="selectRow(child)"
-                        @contextmenu="openContextMenu($event, child)"
-                      >
-                        <td class="h-32px overflow-hidden text-ellipsis whitespace-nowrap pl-36px pr-10px">
-                          <div class="flex min-w-0 items-center gap-6px">
-                            <span class="text-11px text-ink-tertiary">↳</span>
-                            <span class="truncate text-ink-secondary">{{ child.name }}</span>
-                          </div>
-                        </td>
-                        <td class="h-32px px-10px text-right font-mono text-11px tabular-nums text-ink-tertiary">
-                          {{ child.pid }}
-                        </td>
-                        <td
-                          class="h-32px px-10px text-right tabular-nums text-ink-secondary"
-                          :class="heatClass(heatTier(child.cpu, 0.04, 0.08, 0.18, 0.35))"
-                          :title="cpuTooltip(child)"
-                        >
-                          {{ f.percent(child.cpu) }}
-                        </td>
-                        <td
-                          class="h-32px px-10px text-right tabular-nums text-ink-secondary"
-                          :class="heatClass(heatTier(child.memoryBytes, 1 * GB, 2 * GB, 3.5 * GB, 5.5 * GB))"
-                        >
-                          {{ f.bytes(child.memoryBytes) }}
-                        </td>
-                        <td class="h-32px px-10px text-right tabular-nums text-ink-secondary">
-                          {{ fmtSpeedOrDash(child.diskReadBytesPerSec) }}
-                        </td>
-                        <td class="h-32px px-10px text-right tabular-nums text-ink-secondary">
-                          {{ fmtSpeedOrDash(child.diskWriteBytesPerSec) }}
-                        </td>
-                        <td class="h-32px px-10px text-right tabular-nums text-ink-secondary">
-                          {{ fmtSpeedOrDash(netTotalOf(child)) }}
-                        </td>
-                      </tr>
-                    </template>
-                  </template>
-                </template>
+                      {{ row.section.items.length }}
+                    </span>
+                  </div>
+                </td>
+                <td class="h-31px px-10px" />
+                <td class="h-31px px-10px text-right tabular-nums">{{ f.percent(row.section.sumCpu) }}</td>
+                <td class="h-31px px-10px text-right tabular-nums">{{ f.bytes(row.section.sumMem) }}</td>
+                <td class="h-31px px-10px text-right tabular-nums">{{ fmtSpeedOrDash(row.section.sumDiskR) }}</td>
+                <td class="h-31px px-10px text-right tabular-nums">{{ fmtSpeedOrDash(row.section.sumDiskW) }}</td>
+                <td class="h-31px px-10px text-right tabular-nums">{{ fmtSpeedOrDash(row.section.sumNet) }}</td>
               </template>
-            </template>
 
-            <!-- View 2: Process Tree -->
-            <template v-else-if="viewMode === 'tree'">
-              <tr
-                v-for="row in treeRows"
-                :key="row.proc.pid"
-                class="on-mon-proc-row cursor-pointer text-12.5px transition-colors"
-                :class="{ 'on-mon-selected': selectedPid === row.proc.pid }"
-                :data-pid="row.proc.pid"
-                @click="selectRow(row.proc)"
-                @contextmenu="openContextMenu($event, row.proc)"
-              >
+              <!-- App Grouped Primary Process Row -->
+              <template v-else-if="row.kind === 'app-proc'">
+                <td class="h-34px overflow-hidden text-ellipsis whitespace-nowrap pl-12px pr-10px">
+                  <div class="flex min-w-0 items-center gap-7px">
+                    <button
+                      v-if="row.hasMembers"
+                      type="button"
+                      class="inline-flex h-16px w-16px shrink-0 cursor-pointer items-center justify-center rounded-[4px] border-none bg-transparent p-0 text-11px text-ink-tertiary hover:bg-surface-raised hover:text-ink-primary"
+                      :aria-label="t('monitor.table.toggleChildren')"
+                      @click.stop="toggleAppExpand(row.proc)"
+                    >
+                      {{ row.expanded ? '▾' : '▸' }}
+                    </button>
+                    <span v-else class="w-16px shrink-0" />
+                    <OnAppIcon
+                      kind="cask"
+                      :token="row.proc.bundleId ?? row.proc.name"
+                      :name="row.proc.name"
+                      :src="iconSrc(row.proc)"
+                      :size="20"
+                    />
+                    <span class="truncate font-500 text-ink-primary">{{ row.proc.name }}</span>
+                    <span
+                      v-if="row.proc.count > 1"
+                      class="shrink-0 rounded-[5px] bg-surface-chip px-5px text-10.5px leading-16px tabular-nums text-ink-secondary"
+                    >
+                      ×{{ row.proc.count }}
+                    </span>
+                    <span
+                      v-if="row.proc.isSelf"
+                      class="shrink-0 rounded-[4px] bg-accent-coral-subtle px-5px text-10px leading-16px text-ink-accent"
+                    >
+                      {{ t('monitor.processes.self') }}
+                    </span>
+                    <span
+                      v-else-if="row.proc.kind === 'system'"
+                      class="shrink-0 rounded-[4px] bg-surface-chip px-5px text-10px leading-16px text-ink-tertiary"
+                    >
+                      {{ t('monitor.processes.system') }}
+                    </span>
+                  </div>
+                </td>
+                <td class="h-34px px-10px text-right font-mono text-11.5px tabular-nums text-ink-tertiary">
+                  {{ row.proc.count > 1 ? '' : row.proc.pid }}
+                </td>
+                <td
+                  class="h-34px whitespace-nowrap px-10px text-right tabular-nums"
+                  :class="[
+                    row.proc.cpu >= 0.005 ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(row.proc.cpu, 0.04, 0.08, 0.18, 0.35))
+                  ]"
+                >
+                  <span :title="cpuTooltip(row.proc)">
+                    {{ f.percent(row.proc.cpu)
+                    }}<span v-if="coresText(row.proc)" class="ml-4px text-10.5px font-400 text-ink-tertiary">{{
+                      coresText(row.proc)
+                    }}</span>
+                  </span>
+                </td>
+                <td
+                  class="h-34px px-10px text-right tabular-nums"
+                  :class="[
+                    row.proc.memoryBytes >= 0.5 * GB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(row.proc.memoryBytes, 1 * GB, 2 * GB, 3.5 * GB, 5.5 * GB))
+                  ]"
+                >
+                  {{ f.bytes(row.proc.memoryBytes) }}
+                </td>
+                <td
+                  class="h-34px px-10px text-right tabular-nums"
+                  :class="[
+                    (row.proc.diskReadBytesPerSec ?? 0) >= MB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(row.proc.diskReadBytesPerSec, 2 * MB, 6 * MB, 15 * MB, 30 * MB))
+                  ]"
+                >
+                  {{ fmtSpeedOrDash(row.proc.diskReadBytesPerSec) }}
+                </td>
+                <td
+                  class="h-34px px-10px text-right tabular-nums"
+                  :class="[
+                    (row.proc.diskWriteBytesPerSec ?? 0) >= MB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(row.proc.diskWriteBytesPerSec, 1.5 * MB, 4 * MB, 12 * MB, 25 * MB))
+                  ]"
+                >
+                  {{ fmtSpeedOrDash(row.proc.diskWriteBytesPerSec) }}
+                </td>
+                <td
+                  class="h-34px px-10px text-right tabular-nums"
+                  :class="[
+                    (netTotalOf(row.proc) ?? 0) >= 0.5 * MB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(netTotalOf(row.proc), 2 * MB, 6 * MB, 12 * MB, 24 * MB))
+                  ]"
+                >
+                  {{ fmtSpeedOrDash(netTotalOf(row.proc)) }}
+                </td>
+              </template>
+
+              <!-- Expanded App Helper Child Row -->
+              <template v-else-if="row.kind === 'app-child'">
+                <td class="h-32px overflow-hidden text-ellipsis whitespace-nowrap pl-36px pr-10px">
+                  <div class="flex min-w-0 items-center gap-6px">
+                    <span class="text-11px text-ink-tertiary">↳</span>
+                    <span class="truncate text-ink-secondary">{{ row.proc.name }}</span>
+                  </div>
+                </td>
+                <td class="h-32px px-10px text-right font-mono text-11px tabular-nums text-ink-tertiary">
+                  {{ row.proc.pid }}
+                </td>
+                <td
+                  class="h-32px px-10px text-right tabular-nums text-ink-secondary"
+                  :class="heatClass(heatTier(row.proc.cpu, 0.04, 0.08, 0.18, 0.35))"
+                  :title="cpuTooltip(row.proc)"
+                >
+                  <span :title="cpuTooltip(row.proc)">{{ f.percent(row.proc.cpu) }}</span>
+                </td>
+                <td
+                  class="h-32px px-10px text-right tabular-nums text-ink-secondary"
+                  :class="heatClass(heatTier(row.proc.memoryBytes, 1 * GB, 2 * GB, 3.5 * GB, 5.5 * GB))"
+                >
+                  {{ f.bytes(row.proc.memoryBytes) }}
+                </td>
+                <td class="h-32px px-10px text-right tabular-nums text-ink-secondary">
+                  {{ fmtSpeedOrDash(row.proc.diskReadBytesPerSec) }}
+                </td>
+                <td class="h-32px px-10px text-right tabular-nums text-ink-secondary">
+                  {{ fmtSpeedOrDash(row.proc.diskWriteBytesPerSec) }}
+                </td>
+                <td class="h-32px px-10px text-right tabular-nums text-ink-secondary">
+                  {{ fmtSpeedOrDash(netTotalOf(row.proc)) }}
+                </td>
+              </template>
+
+              <!-- Process Tree Row -->
+              <template v-else-if="row.kind === 'tree-proc'">
                 <td
                   class="h-34px overflow-hidden text-ellipsis whitespace-nowrap pr-10px"
                   :style="{ paddingLeft: `${12 + row.depth * 20}px` }"
@@ -892,7 +1084,7 @@ watch(
                   ]"
                   :title="cpuTooltip(row.proc)"
                 >
-                  {{ f.percent(row.proc.cpu) }}
+                  <span :title="cpuTooltip(row.proc)">{{ f.percent(row.proc.cpu) }}</span>
                 </td>
                 <td
                   class="h-34px px-10px text-right tabular-nums"
@@ -921,38 +1113,28 @@ watch(
                 >
                   {{ fmtSpeedOrDash(netTotalOf(row.proc)) }}
                 </td>
-              </tr>
-            </template>
+              </template>
 
-            <!-- View 3: Flat List -->
-            <template v-else>
-              <tr
-                v-for="proc in flatRows"
-                :key="proc.pid"
-                class="on-mon-proc-row cursor-pointer text-12.5px transition-colors"
-                :class="{ 'on-mon-selected': selectedPid === proc.pid }"
-                :data-pid="proc.pid"
-                @click="selectRow(proc)"
-                @contextmenu="openContextMenu($event, proc)"
-              >
+              <!-- Flat List Row -->
+              <template v-else>
                 <td class="h-34px overflow-hidden text-ellipsis whitespace-nowrap pl-12px pr-10px">
                   <div class="flex min-w-0 items-center gap-8px">
                     <OnAppIcon
                       kind="cask"
-                      :token="proc.bundleId ?? proc.name"
-                      :name="proc.name"
-                      :src="iconSrc(proc)"
+                      :token="row.proc.bundleId ?? row.proc.name"
+                      :name="row.proc.name"
+                      :src="iconSrc(row.proc)"
                       :size="20"
                     />
-                    <span class="truncate font-500 text-ink-primary">{{ proc.name }}</span>
+                    <span class="truncate font-500 text-ink-primary">{{ row.proc.name }}</span>
                     <span
-                      v-if="proc.isSelf"
+                      v-if="row.proc.isSelf"
                       class="shrink-0 rounded-[4px] bg-accent-coral-subtle px-5px text-10px leading-16px text-ink-accent"
                     >
                       {{ t('monitor.processes.self') }}
                     </span>
                     <span
-                      v-else-if="proc.kind === 'system'"
+                      v-else-if="row.proc.kind === 'system'"
                       class="shrink-0 rounded-[4px] bg-surface-chip px-5px text-10px leading-16px text-ink-tertiary"
                     >
                       {{ t('monitor.processes.system') }}
@@ -960,47 +1142,51 @@ watch(
                   </div>
                 </td>
                 <td class="h-34px px-10px text-right font-mono text-11.5px tabular-nums text-ink-tertiary">
-                  {{ proc.pid }}
+                  {{ row.proc.pid }}
                 </td>
                 <td
                   class="h-34px px-10px text-right tabular-nums"
                   :class="[
-                    proc.cpu >= 0.005 ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                    heatClass(heatTier(proc.cpu, 0.04, 0.08, 0.18, 0.35))
+                    row.proc.cpu >= 0.005 ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(row.proc.cpu, 0.04, 0.08, 0.18, 0.35))
                   ]"
-                  :title="cpuTooltip(proc)"
+                  :title="cpuTooltip(row.proc)"
                 >
-                  {{ f.percent(proc.cpu) }}
+                  <span :title="cpuTooltip(row.proc)">{{ f.percent(row.proc.cpu) }}</span>
                 </td>
                 <td
                   class="h-34px px-10px text-right tabular-nums"
                   :class="[
-                    proc.memoryBytes >= 0.5 * GB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
-                    heatClass(heatTier(proc.memoryBytes, 1 * GB, 2 * GB, 3.5 * GB, 5.5 * GB))
+                    row.proc.memoryBytes >= 0.5 * GB ? 'font-500 text-ink-primary' : 'text-ink-secondary',
+                    heatClass(heatTier(row.proc.memoryBytes, 1 * GB, 2 * GB, 3.5 * GB, 5.5 * GB))
                   ]"
                 >
-                  {{ f.bytes(proc.memoryBytes) }}
+                  {{ f.bytes(row.proc.memoryBytes) }}
                 </td>
                 <td
                   class="h-34px px-10px text-right tabular-nums"
-                  :class="heatClass(heatTier(proc.diskReadBytesPerSec, 2 * MB, 6 * MB, 15 * MB, 30 * MB))"
+                  :class="heatClass(heatTier(row.proc.diskReadBytesPerSec, 2 * MB, 6 * MB, 15 * MB, 30 * MB))"
                 >
-                  {{ fmtSpeedOrDash(proc.diskReadBytesPerSec) }}
+                  {{ fmtSpeedOrDash(row.proc.diskReadBytesPerSec) }}
                 </td>
                 <td
                   class="h-34px px-10px text-right tabular-nums"
-                  :class="heatClass(heatTier(proc.diskWriteBytesPerSec, 1.5 * MB, 4 * MB, 12 * MB, 25 * MB))"
+                  :class="heatClass(heatTier(row.proc.diskWriteBytesPerSec, 1.5 * MB, 4 * MB, 12 * MB, 25 * MB))"
                 >
-                  {{ fmtSpeedOrDash(proc.diskWriteBytesPerSec) }}
+                  {{ fmtSpeedOrDash(row.proc.diskWriteBytesPerSec) }}
                 </td>
                 <td
                   class="h-34px px-10px text-right tabular-nums"
-                  :class="heatClass(heatTier(netTotalOf(proc), 2 * MB, 6 * MB, 12 * MB, 24 * MB))"
+                  :class="heatClass(heatTier(netTotalOf(row.proc), 2 * MB, 6 * MB, 12 * MB, 24 * MB))"
                 >
-                  {{ fmtSpeedOrDash(netTotalOf(proc)) }}
+                  {{ fmtSpeedOrDash(netTotalOf(row.proc)) }}
                 </td>
-              </tr>
-            </template>
+              </template>
+            </tr>
+
+            <tr v-if="virtualWindow.bottomPad > 0" aria-hidden="true">
+              <td colspan="7" class="border-0 p-0" :style="{ height: `${virtualWindow.bottomPad}px` }" />
+            </tr>
 
             <tr v-if="!hasAnyRows">
               <td colspan="7" class="px-16px py-28px text-center text-12.5px text-ink-tertiary">

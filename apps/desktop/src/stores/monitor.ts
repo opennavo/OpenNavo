@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import type {
   FanChange,
@@ -42,11 +42,37 @@ export const TREND_POINTS = 720;
 const HIDDEN_ITEM: MenuBarItemSetting = { enabled: false, style: 'text' };
 
 /** Later entries win at equal timestamps, so a delayed snapshot cannot replace a live reading. */
-const mergeReadings = <T extends { at: number }>(older: T[], newer: T[]): T[] =>
-  [...new Map([...older, ...newer].map(entry => [entry.at, entry])).values()].sort((a, b) => a.at - b.at);
+const mergeReadings = <T extends { at: number }>(older: T[], newer: T[]): T[] => {
+  if (newer.length === 0) return older;
+  // O(1) monotonic fast path for live 1Hz samples.
+  if (newer.length === 1) {
+    const item = newer[0]!;
+    if (older.length === 0) return [item];
+    const lastAt = older[older.length - 1]!.at;
+    if (item.at > lastAt) return [...older, item];
+    if (item.at === lastAt) return [...older.slice(0, -1), item];
+  }
+  return [...new Map([...older, ...newer].map(entry => [entry.at, entry])).values()].sort((a, b) => a.at - b.at);
+};
 const trendBucket = (at: number) => Math.floor(at / TREND_STEP_MS) * TREND_STEP_MS;
 /** Rust returns averages at bucket starts; live readings replace only their own five-second bucket. */
 function mergeTrend(...groups: MonitorTrendPoint[][]) {
+  // Fast path when appending/replacing a single live bucket onto an already-normalized trend array.
+  if (groups.length === 2 && groups[1]!.length === 1) {
+    const prev = groups[0]!;
+    const raw = groups[1]![0]!;
+    const bucket = trendBucket(raw.at);
+    const pt = raw.at === bucket ? raw : { ...raw, at: bucket };
+    if (prev.length === 0) return [pt];
+    const lastAt = prev[prev.length - 1]!.at;
+    if (bucket === lastAt) return [...prev.slice(0, -1), pt];
+    if (bucket > lastAt) {
+      const cutoff = bucket - TREND_POINTS * TREND_STEP_MS;
+      let start = Math.max(0, prev.length - (TREND_POINTS - 1));
+      while (start < prev.length && prev[start]!.at <= cutoff) start++;
+      return [...prev.slice(start), pt];
+    }
+  }
   const entries = groups
     .flat()
     .map(point => (point.at === trendBucket(point.at) ? point : { ...point, at: trendBucket(point.at) }));
@@ -55,30 +81,56 @@ function mergeTrend(...groups: MonitorTrendPoint[][]) {
   return merged.filter(point => point.at > end - TREND_POINTS * TREND_STEP_MS);
 }
 
-const mean = (values: readonly number[]) =>
-  values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+const meanFans = (fans: readonly FanState[] | null | undefined) => {
+  if (!fans?.length) return null;
+  let sum = 0;
+  for (let i = 0; i < fans.length; i++) sum += fans[i]!.rpm;
+  return sum / fans.length;
+};
+const maxSensorCelsius = (sensors: MonitorSample['sensors']) => {
+  if (!sensors?.length) return null;
+  let max = -Infinity;
+  for (let i = 0; i < sensors.length; i++) {
+    const c = sensors[i]!.celsius;
+    if (c > max) max = c;
+  }
+  return max;
+};
 const topProcessesFromSample = (sample: MonitorSample): TrendProcessSummary[] => {
   const source = sample.processGroups?.length ? sample.processGroups : (sample.processes ?? []);
-  return [...source]
-    .sort((a, b) => b.cpu - a.cpu || b.memoryBytes - a.memoryBytes || a.pid - b.pid)
-    .slice(0, 10)
-    .map(p => ({
-      pid: p.pid,
-      name: p.name,
-      bundleId: p.bundleId,
-      kind: p.kind,
-      count: p.count,
-      cpu: p.cpu,
-      memoryBytes: p.memoryBytes,
-      diskBytesPerSec:
-        p.diskReadBytesPerSec == null && p.diskWriteBytesPerSec == null
-          ? null
-          : (p.diskReadBytesPerSec ?? 0) + (p.diskWriteBytesPerSec ?? 0),
-      netBytesPerSec:
-        p.netDownBytesPerSec == null && p.netUpBytesPerSec == null
-          ? null
-          : (p.netDownBytesPerSec ?? 0) + (p.netUpBytesPerSec ?? 0)
-    }));
+  if (!source.length) return [];
+  const compareProc = (a: (typeof source)[number], b: (typeof source)[number]) =>
+    b.cpu - a.cpu || b.memoryBytes - a.memoryBytes || a.pid - b.pid;
+  // O(P) bounded top-10 insertion instead of cloning and O(P log P) sorting hundreds of processes every second.
+  const top: (typeof source)[number][] = [];
+  for (let i = 0; i < source.length; i++) {
+    const candidate = source[i]!;
+    if (top.length === 10 && compareProc(candidate, top[9]!) >= 0) continue;
+    let pos = top.length;
+    while (pos > 0 && compareProc(candidate, top[pos - 1]!) < 0) pos--;
+    if (top.length < 10) top.splice(pos, 0, candidate);
+    else {
+      top.pop();
+      top.splice(pos, 0, candidate);
+    }
+  }
+  return top.map(p => ({
+    pid: p.pid,
+    name: p.name,
+    bundleId: p.bundleId,
+    kind: p.kind,
+    count: p.count,
+    cpu: p.cpu,
+    memoryBytes: p.memoryBytes,
+    diskBytesPerSec:
+      p.diskReadBytesPerSec == null && p.diskWriteBytesPerSec == null
+        ? null
+        : (p.diskReadBytesPerSec ?? 0) + (p.diskWriteBytesPerSec ?? 0),
+    netBytesPerSec:
+      p.netDownBytesPerSec == null && p.netUpBytesPerSec == null
+        ? null
+        : (p.netDownBytesPerSec ?? 0) + (p.netUpBytesPerSec ?? 0)
+  }));
 };
 /** A trend point from a live sample, so an open hour chart keeps moving between loads. */
 const trendPoint = (sample: MonitorSample): MonitorTrendPoint => ({
@@ -90,8 +142,8 @@ const trendPoint = (sample: MonitorSample): MonitorTrendPoint => ({
   diskWrite: sample.disk.writeBytesPerSec,
   netDown: sample.network.downBytesPerSec,
   netUp: sample.network.upBytesPerSec,
-  temperature: sample.sensors?.length ? Math.max(...sample.sensors.map(reading => reading.celsius)) : null,
-  fanRpm: mean((sample.fans ?? []).map(fan => fan.rpm)),
+  temperature: maxSensorCelsius(sample.sensors),
+  fanRpm: meanFans(sample.fans),
   battery: sample.battery?.percent ?? null,
   topProcesses: topProcessesFromSample(sample)
 });
@@ -99,22 +151,22 @@ const trendPoint = (sample: MonitorSample): MonitorTrendPoint => ({
 export const useMonitorStore = defineStore('monitor', () => {
   const settings = useSettingsStore();
 
-  const system = ref<SystemInfo | null>(null);
-  const available = ref<MonitorModule[]>([]);
-  const history = ref<MonitorSample[]>([]);
-  const views = ref<Partial<Record<MonitorView, MonitorModule[]>>>({});
-  const helper = ref<FanHelperStatus | null>(null);
-  const residentStatus = ref<MonitorResidentStatus | null>(null);
+  const system = shallowRef<SystemInfo | null>(null);
+  const available = shallowRef<MonitorModule[]>([]);
+  const history = shallowRef<MonitorSample[]>([]);
+  const views = shallowRef<Partial<Record<MonitorView, MonitorModule[]>>>({});
+  const helper = shallowRef<FanHelperStatus | null>(null);
+  const residentStatus = shallowRef<MonitorResidentStatus | null>(null);
   /** Latest fan change pushed by Rust, including automatic hand-backs to the system and why. */
-  const fanChange = ref<FanChange | null>(null);
+  const fanChange = shallowRef<FanChange | null>(null);
   /** Fan states from a command or fan:changed, newer than the last sample until a newer one arrives. */
-  const fanOverride = ref<FanState[] | null>(null);
+  const fanOverride = shallowRef<FanState[] | null>(null);
   /** When fanOverride arrived; a sample captured before it still carries the previous fan state. */
   let fanOverrideAt = 0;
   /** Null until a detail switches to the hour view. */
-  const trend = ref<MonitorTrendPoint[] | null>(null);
+  const trend = shallowRef<MonitorTrendPoint[] | null>(null);
   /** Own-user TCP/UDP sockets and listening ports (loaded on demand for the Connections tab & inspector). */
-  const connections = ref<NetworkConnection[]>([]);
+  const connections = shallowRef<NetworkConnection[]>([]);
   const connectionsLoading = ref(false);
   /** When paused by the user, incoming samples buffer without updating the displayed snapshot until resumed. */
   const paused = ref(false);

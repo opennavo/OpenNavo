@@ -54,13 +54,15 @@ function installs(item: LocalItem, shown: Period): number | null {
 const entries = computed<OnRankingsEntry[] | null>(() => {
   const shown = data.value && (!error.value || data.value.period === period.value) ? data.value : undefined;
   if (!shown) return error.value ? [] : null;
+  const loc = appLocale.value;
+  const noStats = t('rankings.noStats');
   return shown.items.map((item, index) => {
     const value = installs(item, shown.period);
     const pkg = toSummary(item);
     return {
       rank: index + 1,
       pkg,
-      value: value === null ? t('rankings.noStats') : formatCountCompact(value, { locale: appLocale.value }),
+      value: value === null ? noStats : formatCountCompact(value, { locale: loc }),
       href: `/package/cask/${pkg.token}`
     };
   });

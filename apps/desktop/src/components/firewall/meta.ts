@@ -1,4 +1,4 @@
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import { cachedFileSrc } from '@/stores/localApps';
 import type { OnChipTone } from '@opennavo/ui';
 import type { FirewallApp, FirewallExtensionState, FirewallRule, FirewallSigner, FirewallStatus } from '@/ipc/bindings';
 
@@ -40,7 +40,7 @@ export function stepState(status: FirewallStatus, step: SetupStep): 'done' | 'ac
 export const ANSWER_DELAY_MS = 1000;
 
 /** Icon Rust exported into the asset-protocol cache; browser mode (dev:web) falls back to letter tiles. */
-export const appIcon = (app: FirewallApp | null) => (app?.iconPath && isTauri() ? convertFileSrc(app.iconPath) : null);
+export const appIcon = (app: FirewallApp | null) => cachedFileSrc(app?.iconPath);
 
 /** Command-line tools and other programs outside an app get a terminal tile instead of an app icon. */
 export const isBundle = (app: FirewallApp) => app.bundlePath !== null;

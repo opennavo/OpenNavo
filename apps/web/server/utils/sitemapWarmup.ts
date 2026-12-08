@@ -1,14 +1,94 @@
+import { randomUUID } from 'node:crypto';
+import Redis from 'ioredis';
 import { packageSitemaps } from '../../shared/utils/sitemapBuckets';
+
+export const SITEMAP_WARMUP_LOCK_TTL_SECONDS = 180;
 
 export const SITEMAP_WARMUP_PATHS = [
   '/sitemap_index.xml',
   ...Object.keys(packageSitemaps).map(name => `/__sitemap__/${name}.xml`)
 ];
 
+export interface WarmupLock {
+  release: () => Promise<void>;
+}
+
 export interface WarmupOptions {
   signal?: AbortSignal;
   ready?: (signal: AbortSignal) => Promise<boolean>;
   includeVersions?: boolean | (() => Promise<boolean>);
+  /**
+   * Optional cross-replica coordination lock. Returning null skips warmup because another replica
+   * of the same build already claimed the shared Redis warmup slot.
+   */
+  acquireLock?: (signal: AbortSignal) => Promise<WarmupLock | null>;
+}
+
+const RELEASE_LOCK_LUA =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
+
+export interface RedisLockClient {
+  connect?: () => Promise<unknown>;
+  on?: (event: 'error', listener: (error: unknown) => void) => unknown;
+  set: (key: string, value: string, expiryMode: 'EX', time: number, setMode: 'NX') => Promise<'OK' | null>;
+  eval: (script: string, numkeys: number, ...args: string[]) => Promise<unknown>;
+  quit: () => Promise<unknown>;
+  disconnect: () => void;
+}
+
+export function createRedisLockClient(redisUrl: string): RedisLockClient {
+  const client = new Redis(redisUrl, {
+    lazyConnect: true,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 1000,
+    commandTimeout: 1000,
+    enableOfflineQueue: false
+  });
+  client.on('error', () => {});
+  return client as unknown as RedisLockClient;
+}
+
+async function closeLockClient(client: RedisLockClient): Promise<void> {
+  try {
+    await client.quit();
+  } catch {
+    client.disconnect();
+  }
+}
+
+/**
+ * Claims a short-TTL `SET ... NX EX` lock in shared Redis so multiple web replicas booting together
+ * do not simultaneously stampede api-ssr and Redis rendering the same 25 sitemaps.
+ */
+export async function acquireRedisWarmupLock(
+  redisUrl: string,
+  lockKey: string,
+  ttlSeconds = SITEMAP_WARMUP_LOCK_TTL_SECONDS,
+  clientFactory: (url: string) => RedisLockClient = createRedisLockClient
+): Promise<WarmupLock | null> {
+  const token = randomUUID();
+  const client = clientFactory(redisUrl);
+  client.on?.('error', () => {});
+  let acquired: 'OK' | null;
+  try {
+    await client.connect?.();
+    acquired = await client.set(lockKey, token, 'EX', ttlSeconds, 'NX');
+  } finally {
+    await closeLockClient(client);
+  }
+  if (acquired !== 'OK') return null;
+  return {
+    release: async () => {
+      const releaser = clientFactory(redisUrl);
+      releaser.on?.('error', () => {});
+      try {
+        await releaser.connect?.();
+        await releaser.eval(RELEASE_LOCK_LUA, 1, lockKey, token);
+      } finally {
+        await closeLockClient(releaser);
+      }
+    }
+  };
 }
 
 /** Abort both waits and our ownership of in-flight work, even if a transport ignores cancellation. */
@@ -71,6 +151,7 @@ export async function warmSitemaps(
   let success = 0;
   let failed = 0;
   let outcome = 'complete';
+  let lock: WarmupLock | null | undefined;
   const cancelled = () => signal.aborted || stopped();
   try {
     if (options.ready) {
@@ -104,6 +185,19 @@ export async function warmSitemaps(
       }
     }
     if (cancelled()) return;
+    if (options.acquireLock) {
+      try {
+        lock = await cancellable(options.acquireLock(signal), signal);
+      } catch {
+        if (cancelled()) return;
+        // Fail open when Redis is unreachable so sitemaps still warm rather than staying cold.
+        lock = undefined;
+      }
+      if (lock === null) {
+        outcome = 'skipped_locked';
+        return;
+      }
+    }
     const fontsEnabled = typeof includeFonts === 'function' ? await cancellable(includeFonts(), signal) : includeFonts;
     const versionsEnabled =
       options.includeVersions === undefined
@@ -141,6 +235,9 @@ export async function warmSitemaps(
     if (!cancelled()) outcome = 'error';
   } finally {
     if (cancelled()) outcome = 'cancelled';
+    if (lock && (outcome !== 'complete' || failed > 0)) {
+      await lock.release().catch(() => undefined);
+    }
     console.info(
       `[opennavo] sitemap warmup summary: success=${success} failed=${failed} durationMs=${Date.now() - started} outcome=${outcome}`
     );

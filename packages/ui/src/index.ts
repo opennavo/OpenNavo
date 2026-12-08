@@ -153,7 +153,7 @@ export type { OnSegmentedOption, OnTabItem } from './types';
 
 export { ON_UI_LOCALE, createOnUi, useUiLocale, useUiMessages } from './composables/locale';
 export { createToastQueue } from './composables/toast';
-export type { OnToastInput, ToastQueue } from './composables/toast';
+export type { OnToastInput, ToastQueue, ToastQueueOptions } from './composables/toast';
 export { BUNDLED_ICONS, CATEGORY_ICONS, UI_ICONS, getIcon } from './icons';
 export type { IconData } from './icons';
 export { collectionIcons } from './utils/collections';

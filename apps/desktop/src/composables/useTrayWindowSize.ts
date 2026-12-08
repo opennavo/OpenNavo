@@ -13,11 +13,19 @@ export function useTrayWindowSize(content: Ref<HTMLElement | null>) {
     // The updates popover, the shared monitoring popover and the firewall's question all size themselves to content.
     if (!['tray', 'tray-monitor', 'firewall-alert'].includes(window.label)) return;
     let previous = '';
-    observer = new ResizeObserver(() => {
+    observer = new ResizeObserver((entries?: ResizeObserverEntry[]) => {
       if (!content.value) return;
-      const bounds = content.value.getBoundingClientRect();
-      const width = Math.ceil(bounds.width);
-      const height = Math.ceil(bounds.height);
+      const entry = entries?.[0];
+      const box = entry?.borderBoxSize?.[0];
+      let rawW = box ? box.inlineSize : 0;
+      let rawH = box ? box.blockSize : 0;
+      if (!rawW || !rawH) {
+        const bounds = content.value.getBoundingClientRect();
+        rawW = bounds.width;
+        rawH = bounds.height;
+      }
+      const width = Math.ceil(rawW);
+      const height = Math.ceil(rawH);
       const key = `${width}/${height}`;
       if (!width || !height || key === previous) return;
       previous = key;

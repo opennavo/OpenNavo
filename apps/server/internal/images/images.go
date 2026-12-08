@@ -36,6 +36,9 @@ const MaxUploadBytes = 5 * 1024 * 1024
 // pixels plus PNG overhead; a small JPEG upload can produce a much larger PNG.
 const MaxNormalizedBytes = 48 * 1024 * 1024
 
+// Bound concurrent full-frame RGBA decodes and resizes so simultaneous 32MP uploads cannot OOM the API.
+var processLimit = make(chan struct{}, 2)
+
 func Process(data []byte, kind string) ([]Variant, *string, error) {
 	return process(data, kind, MaxUploadBytes, false)
 }
@@ -50,6 +53,8 @@ func process(data []byte, kind string, maxBytes int, normalized bool) ([]Variant
 	if len(data) > maxBytes {
 		return nil, nil, errors.New("image too large")
 	}
+	processLimit <- struct{}{}
+	defer func() { <-processLimit }()
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, nil, errors.New("unsupported image")

@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
@@ -13,12 +12,8 @@ type integrationFact struct {
 	Evidence facts.Proof `json:"evidence"`
 }
 
-func (s *PublicService) integrationFacts(ctx context.Context, id int64, version string, now time.Time) ([]integrationFact, error) {
+func integrationFactsFromRecords(records []facts.Record, version string, now time.Time) []integrationFact {
 	out := []integrationFact{}
-	records, err := s.Store.FactRecords(ctx, id)
-	if err != nil {
-		return nil, err
-	}
 	for _, r := range records {
 		if r.Kind != "integration" || r.Evidence.At(now).Status != "verified" {
 			continue
@@ -29,5 +24,5 @@ func (s *PublicService) integrationFacts(ctx context.Context, id int64, version 
 		}
 		out = append(out, integrationFact{v, r.Evidence.At(now)})
 	}
-	return out, nil
+	return out
 }

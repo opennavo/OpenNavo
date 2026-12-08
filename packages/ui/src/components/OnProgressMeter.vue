@@ -51,6 +51,8 @@ const percent = computed(() => (determinate.value ? Math.min(100, Math.max(0, pr
 }
 
 .on-meter-indeterminate {
+  left: 0;
+  will-change: transform;
   animation: on-meter-sweep 1.2s ease-in-out infinite alternate;
 }
 
@@ -60,10 +62,10 @@ const percent = computed(() => (determinate.value ? Math.min(100, Math.max(0, pr
 
 @keyframes on-meter-sweep {
   from {
-    left: 0;
+    transform: translateX(0);
   }
   to {
-    left: 70%;
+    transform: translateX(calc(700% / 3));
   }
 }
 
@@ -72,6 +74,8 @@ const percent = computed(() => (determinate.value ? Math.min(100, Math.max(0, pr
     left: 0;
     width: 100%;
     opacity: 0.45;
+    transform: none;
+    will-change: auto;
     animation: none;
   }
 

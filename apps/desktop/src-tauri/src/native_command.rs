@@ -74,6 +74,7 @@ pub fn output(program: &str, args: &[&str], timeout: Duration) -> Result<Output,
             AppError::new("E_UNKNOWN", "command_stderr")
         })?));
     let start = Instant::now();
+    let mut poll_sleep = Duration::from_micros(200);
     let status = loop {
         if let Some(status) = child.0.try_wait()?
             && out.is_finished()
@@ -81,10 +82,13 @@ pub fn output(program: &str, args: &[&str], timeout: Duration) -> Result<Output,
         {
             break status;
         }
-        if start.elapsed() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             return Err(AppError::new("E_TIMEOUT", "command_timeout"));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let remaining = timeout.saturating_sub(elapsed);
+        std::thread::sleep(poll_sleep.min(remaining));
+        poll_sleep = (poll_sleep * 2).min(Duration::from_millis(10));
     };
     let bytes = out
         .join()

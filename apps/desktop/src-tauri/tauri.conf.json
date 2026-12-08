@@ -15,6 +15,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "visible": false,
         "title": "OpenNavo",
         "width": 1400,

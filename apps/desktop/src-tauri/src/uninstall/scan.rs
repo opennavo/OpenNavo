@@ -150,6 +150,7 @@ pub(super) struct Builder<'a> {
     pub entry: PlanEntry,
     pub all: Vec<CachedApp>,
     pub flag: &'a AtomicBool,
+    pub emit_progress: bool,
     pub last_progress: Instant,
     pub checked: i64,
     pub total: i64,
@@ -229,7 +230,9 @@ impl Builder<'_> {
     pub(super) fn progress(&mut self, location: &Path, force: bool) -> Result<(), AppError> {
         check_cancel(self.flag)?;
         self.checked += 1;
-        if force || self.last_progress.elapsed() >= Duration::from_millis(100) {
+        if self.emit_progress
+            && (force || self.last_progress.elapsed() >= Duration::from_millis(100))
+        {
             self.last_progress = Instant::now();
             (self.engine.sink)(CoreEvent::UninstallScan(ScanProgress {
                 request_id: self.entry.plan.plan_id.clone(),
@@ -363,6 +366,26 @@ pub(super) fn scan_plan(
     permissions: Permissions,
     flag: &AtomicBool,
 ) -> Result<PlanEntry, AppError> {
+    scan_plan_inner(
+        engine,
+        request,
+        targets,
+        source_rules,
+        permissions,
+        flag,
+        true,
+    )
+}
+
+pub(super) fn scan_plan_inner(
+    engine: &Engine,
+    request: &str,
+    targets: Vec<CachedApp>,
+    source_rules: BTreeMap<String, Value>,
+    permissions: Permissions,
+    flag: &AtomicBool,
+    emit_progress: bool,
+) -> Result<PlanEntry, AppError> {
     let locations = engine.roots.locations();
     let time = now();
     let all: Vec<_> = engine
@@ -378,6 +401,7 @@ pub(super) fn scan_plan(
         all,
         references,
         flag,
+        emit_progress,
         last_progress: Instant::now(),
         checked: 0,
         total: (locations.len() * targets.len()) as i64,
@@ -1084,7 +1108,9 @@ fn apple_safe(path: &Path, app: &CachedApp) -> bool {
 }
 pub fn shared_with(path: &Path, target: &CachedApp, all: &[CachedApp]) -> Vec<String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let stem = path.file_stem();
     let text = path.to_string_lossy().to_lowercase();
+    let path_service = std::cell::OnceCell::new();
     let mut result = BTreeSet::new();
     for other in all.iter().filter(|a| a.app.id != target.app.id) {
         let id = other.app.bundle_id.as_deref().unwrap_or_default();
@@ -1095,20 +1121,34 @@ pub fn shared_with(path: &Path, target: &CachedApp, all: &[CachedApp]) -> Vec<St
             .chain(other.identity.groups.iter())
             .chain(other.identity.component_ids.iter())
             .any(|g| rules::bundle_matches(&name, g));
-        let receipt = other.receipts.iter().any(|r| {
-            r.files.iter().any(|f| f == path || f.starts_with(path))
-                || path.file_stem().is_some_and(|p| p == r.id.as_str())
-        });
-        let known = (name == ".docker"
-            && (id.starts_with("dev.orbstack") || id.starts_with("com.docker")))
-            || ((text.contains("microsoft autoupdate")
-                || text.contains("com.microsoft.autoupdate"))
-                && id.starts_with("com.microsoft."))
-            || ((text.contains("google/keystone") || text.contains("com.google.keystone"))
-                && id.starts_with("com.google."))
-            || ((text.contains("adobe/coresync") || text.contains("adobe common"))
-                && id.starts_with("com.adobe."));
-        let service_ref = service(path).is_some_and(|s| s.matches(other));
+        let receipt = !entitlement
+            && other.receipts.iter().any(|r| {
+                r.files.iter().any(|f| f == path || f.starts_with(path))
+                    || stem.is_some_and(|p| p == r.id.as_str())
+            });
+        let known = !entitlement
+            && !receipt
+            && ((name == ".docker"
+                && (id.starts_with("dev.orbstack") || id.starts_with("com.docker")))
+                || ((text.contains("microsoft autoupdate")
+                    || text.contains("com.microsoft.autoupdate"))
+                    && id.starts_with("com.microsoft."))
+                || ((text.contains("google/keystone") || text.contains("com.google.keystone"))
+                    && id.starts_with("com.google."))
+                || ((text.contains("adobe/coresync") || text.contains("adobe common"))
+                    && id.starts_with("com.adobe.")));
+        let service_ref = !entitlement
+            && !receipt
+            && !known
+            && path_service
+                .get_or_init(|| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("plist"))
+                        .then(|| service(path))
+                        .flatten()
+                })
+                .as_ref()
+                .is_some_and(|s| s.matches(other));
         if entitlement || receipt || known || service_ref {
             result.insert(other.app.name.clone());
         }

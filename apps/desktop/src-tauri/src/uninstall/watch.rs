@@ -3,7 +3,10 @@ pub fn install(app: &tauri::AppHandle) {
     use objc2::rc::Retained;
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSNotificationCenter, NSOperationQueue, NSString};
-    use std::sync::Arc;
+    use std::sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    };
     use tauri::Manager;
     let Some(core) = app.try_state::<Arc<crate::core::DesktopCore>>() else {
         return;
@@ -43,19 +46,51 @@ pub fn install(app: &tauri::AppHandle) {
             });
         }
     }
+    fn schedule_running_update(
+        weak: &Weak<super::Engine>,
+        pending: &Arc<AtomicBool>,
+        dirty: &Arc<AtomicBool>,
+    ) {
+        // Use SeqCst for the two-atomic Dekker handshake so ARM64 cannot reorder Store-Load across distinct atomics.
+        dirty.store(true, Ordering::SeqCst);
+        if pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = weak.clone();
+        let pending = pending.clone();
+        let dirty = dirty.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            loop {
+                dirty.store(false, Ordering::SeqCst);
+                let Some(engine) = weak.upgrade() else {
+                    pending.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let _ = engine.update_running();
+                if !dirty.load(Ordering::SeqCst) {
+                    pending.store(false, Ordering::SeqCst);
+                    if !dirty.load(Ordering::SeqCst) || pending.swap(true, Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        });
+    }
     let center: Retained<NSNotificationCenter> =
         NSWorkspace::sharedWorkspace().notificationCenter();
+    let pending = Arc::new(AtomicBool::new(false));
+    let dirty = Arc::new(AtomicBool::new(false));
     let mut tokens = vec![];
     for name in [
         "NSWorkspaceDidLaunchApplicationNotification",
         "NSWorkspaceDidTerminateApplicationNotification",
     ] {
         let weak = weak.clone();
+        let pending = pending.clone();
+        let dirty = dirty.clone();
         let block = block2::RcBlock::new(
             move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
-                if let Some(engine) = weak.upgrade() {
-                    let _ = engine.update_running();
-                }
+                schedule_running_update(&weak, &pending, &dirty);
             },
         );
         let token = unsafe {

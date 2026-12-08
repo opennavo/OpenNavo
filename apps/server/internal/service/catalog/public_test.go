@@ -1,11 +1,18 @@
 package catalog
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"testing"
+	"time"
 
+	"github.com/opennavo/opennavo/server/gen/publicapi"
+	"github.com/opennavo/opennavo/server/internal/cache"
+	"github.com/opennavo/opennavo/server/internal/domain"
+	"github.com/opennavo/opennavo/server/internal/facts"
 	"github.com/opennavo/opennavo/server/internal/homebrew"
+	"github.com/opennavo/opennavo/server/internal/seo"
 	"github.com/opennavo/opennavo/server/internal/store"
 	"github.com/stretchr/testify/require"
 )
@@ -111,4 +118,99 @@ func TestDisambiguatedName(t *testing.T) {
 	require.Equal(t, "Buzz (Example Studio)", disambiguatedName("Buzz", "buzz", &developer))
 	require.Equal(t, "Buzz (buzz-other)", disambiguatedName("Buzz", "buzz-other", nil))
 	require.Equal(t, "Buzz (Example Studio)", disambiguatedName("Buzz (Example Studio)", "buzz", &developer))
+}
+
+func TestDetailCacheHitRequiresZeroStoreQueriesAndRefreshesExpiry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	proof := facts.NewProof("https://vendor.example/help", now.Add(-time.Minute), time.Hour, "verified", now)
+	policy := seo.Policy{IntentPagesEnabled: true}
+	baseFacts := seo.Facts{
+		Kind:                  "cask",
+		Token:                 "zero-pg",
+		Name:                  "Zero PG",
+		Version:               "1.0",
+		Summary:               "Fast app",
+		Description:           "1",
+		HasSubstantiveContent: true,
+		SourceLocale:          "en-US",
+		PublishedLocales:      []string{"en-US"},
+		ReadyLocales:          []string{"en-US"},
+		Installs30d:           100,
+		Rank30d:               1,
+	}
+	issues := []publicapi.KnownIssueFact{}
+	integrations := []publicapi.AppIntegrationFact{{Name: "Example MCP"}}
+	payload := cachedPackageDetail{
+		PackageDetail: publicapi.PackageDetail{
+			Kind:     publicapi.PackageKindCask,
+			Token:    "zero-pg",
+			Indexing: &publicapi.PackageIndexing{},
+			Facts:    &publicapi.AppFacts{Issues: &issues, Integrations: &integrations},
+		},
+		CacheMeta: &detailCacheMeta{
+			PackageID: 42,
+			Policy:    policy,
+			BaseFacts: baseFacts,
+			IssueProofs: []cachedIssueProof{
+				{Locale: "en-US", Proof: proof},
+				{Locale: "en-US", Proof: proof},
+				{Locale: "en-US", Proof: proof},
+			},
+			IntentSwitches: []store.IntentPage{
+				{PackageID: 42, PageKind: "alternatives", Locale: "en-US"},
+				{PackageID: 42, PageKind: "uninstall", Locale: "en-US"},
+			},
+			UninstallContent: true,
+			AltIntents: []store.AlternativeIntentProof{
+				{Reasons: []string{"open_source"}, Attributes: []store.AltAttributeProof{{Name: "open_source", BooleanValue: true, Evidence: proof}}},
+				{Reasons: []string{"open_source"}, Attributes: []store.AltAttributeProof{{Name: "open_source", BooleanValue: true, Evidence: proof}}},
+				{Reasons: []string{"open_source"}, Attributes: []store.AltAttributeProof{{Name: "open_source", BooleanValue: true, Evidence: proof}}},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	mem := &memoryCache{entries: map[string][]byte{
+		cache.PackageDetailPrefix + "cask:zero-pg:en-US": raw,
+		"c:cfg:app-integrations":                         []byte("false"),
+	}}
+	// Store is nil: any post-cache database read would panic immediately.
+	svc := &PublicService{Store: nil, Cache: mem, Now: func() time.Time { return now }}
+	detail, err := svc.Detail(ctx, "cask", "zero-pg", "en-US")
+	require.NoError(t, err)
+	require.True(t, detail.Indexing.Pages.Troubleshooting.Announce)
+	require.True(t, detail.Indexing.Pages.Alternatives.Announce)
+	require.True(t, detail.Indexing.Pages.Uninstall.Announce)
+	require.Empty(t, *detail.Facts.Integrations)
+
+	// Crossing proof expiry withdraws troubleshooting and alternatives without any DB query or cache purge,
+	// while uninstall (backed by Homebrew cask artifacts) remains admitted.
+	now = now.Add(2 * time.Hour)
+	detail, err = svc.Detail(ctx, "cask", "zero-pg", "en-US")
+	require.NoError(t, err)
+	require.False(t, detail.Indexing.Pages.Troubleshooting.Announce)
+	require.False(t, detail.Indexing.Pages.Alternatives.Announce)
+	require.True(t, detail.Indexing.Pages.Uninstall.Announce)
+}
+
+func TestListServesFromCacheAndSeparatesCapabilities(t *testing.T) {
+	ctx := context.Background()
+	mem := &memoryCache{entries: map[string][]byte{}}
+	filter := store.PublicFilter{Kind: "cask", Category: "dev-tools", Sort: "popular", Locale: "en-US", Current: 1, Size: 24, IncludeFonts: true}
+	key := "c:pkg:list:c1:cask:dev-tools:popular::en-US:1:24:true:false:false"
+	raw, err := json.Marshal(SummaryPage{Current: 1, Size: 24, Total: 1, Records: []publicapi.PackageSummary{{Token: "cached-app"}}})
+	require.NoError(t, err)
+	require.NoError(t, mem.Save(ctx, key, raw, time.Minute))
+	rawLinks, err := json.Marshal(SummaryPage{Current: 1, Size: 24, Total: 2, Records: []publicapi.PackageSummary{{Token: "cached-app"}, {Token: "link-app"}}})
+	require.NoError(t, err)
+	require.NoError(t, mem.Save(ctx, key+":links", rawLinks, time.Minute))
+
+	svc := &PublicService{Store: nil, Cache: mem}
+	page, err := svc.List(ctx, filter)
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	withLinks, err := svc.List(domain.WithLinks(ctx, true), filter)
+	require.NoError(t, err)
+	require.Equal(t, 2, withLinks.Total)
 }

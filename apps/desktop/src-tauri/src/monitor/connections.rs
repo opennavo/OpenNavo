@@ -73,7 +73,30 @@ fn c_str_buf(buf: &[u8]) -> String {
 }
 
 #[cfg(target_os = "macos")]
+type CachedConnections = (std::time::Instant, Vec<NetworkConnection>);
+
+#[cfg(target_os = "macos")]
 pub fn list() -> Vec<NetworkConnection> {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    static CACHE: Mutex<Option<CachedConnections>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, items)) = guard.as_ref()
+        && at.elapsed() < Duration::from_millis(1200)
+    {
+        return items.clone();
+    }
+    let fresh = scan_macos();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+#[cfg(target_os = "macos")]
+fn scan_macos() -> Vec<NetworkConnection> {
     use libc::{
         PROC_PIDLISTFDS, PROC_PIDTBSDINFO, PROX_FDTYPE_SOCKET, proc_bsdinfo, proc_fdinfo,
         proc_listallpids, proc_pidinfo,
@@ -130,6 +153,10 @@ pub fn list() -> Vec<NetworkConnection> {
             .collect()
     });
 
+    let fd_elem_size = std::mem::size_of::<proc_fdinfo>();
+    // Reuse a single FD buffer across all processes, avoiding per-PID heap allocations and
+    // skipping the initial size-probe syscall for the >98% of processes with < 256 FDs.
+    let mut fds = vec![unsafe { std::mem::zeroed::<proc_fdinfo>() }; 256];
     let mut out = Vec::new();
     for &pid in &pids {
         if pid <= 0 {
@@ -154,24 +181,30 @@ pub fn list() -> Vec<NetworkConnection> {
             continue;
         }
 
-        let fd_bytes = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if fd_bytes <= 0 {
-            continue;
-        }
-        let fd_elem_size = std::mem::size_of::<proc_fdinfo>();
-        let fd_cap = (fd_bytes as usize / fd_elem_size).saturating_add(16);
-        let mut fds = vec![unsafe { std::mem::zeroed::<proc_fdinfo>() }; fd_cap];
-        let filled = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDLISTFDS,
-                0,
-                fds.as_mut_ptr().cast(),
-                (fds.len() * fd_elem_size) as i32,
-            )
-        };
+        let buf_bytes = (fds.len() * fd_elem_size) as i32;
+        let mut filled =
+            unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), buf_bytes) };
         if filled <= 0 {
             continue;
+        }
+        if filled >= buf_bytes {
+            let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+            if needed > buf_bytes {
+                let fd_cap = (needed as usize / fd_elem_size).saturating_add(32);
+                fds.resize(fd_cap, unsafe { std::mem::zeroed::<proc_fdinfo>() });
+                filled = unsafe {
+                    proc_pidinfo(
+                        pid,
+                        PROC_PIDLISTFDS,
+                        0,
+                        fds.as_mut_ptr().cast(),
+                        (fds.len() * fd_elem_size) as i32,
+                    )
+                };
+                if filled <= 0 {
+                    continue;
+                }
+            }
         }
         let fd_count = (filled as usize / fd_elem_size).min(fds.len());
 

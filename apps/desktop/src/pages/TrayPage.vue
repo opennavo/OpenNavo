@@ -1,15 +1,13 @@
 <script setup lang="ts">
-import { computed, useTemplateRef } from 'vue';
+import { computed, ref, useTemplateRef } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
-import { emitTo } from '@tauri-apps/api/event';
-import { getAllWindows, getCurrentWindow } from '@tauri-apps/api/window';
+import { cachedFileSrc } from '@/stores/localApps';
 import { formatPercent, formatVersionChange } from '@opennavo/shared';
 import { OnAppIcon, OnButton, OnIcon, OnLogo, OnProgressMeter } from '@opennavo/ui';
-import type { DeepLinkEvent, OutdatedItem, TaskKind } from '@/ipc/bindings';
+import type { OutdatedItem, TaskKind, TaskTarget } from '@/ipc/bindings';
+import { commands, unwrap } from '@/ipc/client';
 import { useAppLocale } from '@/composables/useAppLocale';
 import { usePackageState } from '@/composables/usePackageState';
-import { useToasts } from '@/composables/useToasts';
 import { useTrayWindowSize } from '@/composables/useTrayWindowSize';
 import { useLibraryStore, useTasksStore, useUpdatesStore } from '@/stores';
 import { rowKey, updateRequest } from '@/stores/updates';
@@ -27,8 +25,8 @@ const { appLocale } = useAppLocale();
 const library = useLibraryStore();
 const updates = useUpdatesStore();
 const tasks = useTasksStore();
-const toasts = useToasts();
 const { errorText } = usePackageState();
+const openError = ref<string | null>(null);
 
 // Local apps outside Homebrew (`app`) and App Store apps (`mas`) are not in the library; use the name recorded on the task.
 const inLibrary = (kind: TaskKind): kind is Exclude<TaskKind, 'app' | 'mas'> => kind !== 'app' && kind !== 'mas';
@@ -37,7 +35,7 @@ const nameOf = (kind: TaskKind, token: string, fallback?: string | null) =>
 
 function iconOf(kind: TaskKind, token: string) {
   const path = inLibrary(kind) ? library.find(kind, token)?.iconPath : null;
-  return path && isTauri() ? convertFileSrc(path) : null;
+  return cachedFileSrc(path);
 }
 
 const running = computed(() => {
@@ -67,29 +65,19 @@ const busy = (item: OutdatedItem) => {
 };
 
 async function upgrade(items: readonly OutdatedItem[]) {
-  try {
-    // Routed targets (App Store by adamId, other sources by local app); the main window matches them to rows.
-    const targets = items.map(item => updateRequest(item).target);
-    await openMain('/updates');
-    await emitTo('main', 'updates:requested', targets);
-  } catch (error) {
-    toasts.push({ tone: 'danger', title: t('errors.actionFailed'), description: errorText(error) });
-  }
+  // Routed targets (App Store by adamId, other sources by local app); the main window matches them to rows.
+  const targets = items.map(item => updateRequest(item).target);
+  await openMain('/updates', targets);
 }
 
-// Show and navigate the main window, then hide the popover.
-async function openMain(route: string) {
-  const main = (await getAllWindows()).find(window => window.label === 'main');
-  await main?.unminimize();
-  await main?.show();
-  await main?.setFocus();
-  const payload: DeepLinkEvent = {
-    url: `opennavo://${route.replace(/^\//, '')}`,
-    route,
-    action: null
-  };
-  await emitTo('main', 'deeplink:received', payload);
-  await getCurrentWindow().hide();
+// Ensure, show and navigate the main window through the backend, then hide the popover.
+async function openMain(route: string, targets: TaskTarget[] | null = null) {
+  openError.value = null;
+  try {
+    await unwrap(commands.trayOpenInMain(route, targets));
+  } catch (error) {
+    openError.value = errorText(error);
+  }
 }
 </script>
 
@@ -185,6 +173,15 @@ async function openMain(route: string) {
           {{ t('tray.updateAll', { count: updates.actionable.length }, { plural: updates.actionable.length }) }}
         </OnButton>
       </div>
+
+      <p
+        v-if="openError !== null"
+        role="alert"
+        data-testid="tray-open-error"
+        class="mx-16px mb-12px mt-0 shrink-0 rounded-default bg-status-danger-subtle px-12px py-10px text-12.5px leading-[1.55] text-status-danger"
+      >
+        {{ t('errors.actionFailed') }}<span v-if="openError"> · {{ openError }}</span>
+      </p>
 
       <footer
         class="flex shrink-0 items-center justify-between border-t border-t-solid border-line-subtle px-16px py-10px text-12.5px"

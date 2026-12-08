@@ -19,10 +19,20 @@ interface Page<T> {
 
 const CACHE_TTL = 6 * 60 * 60 * 1000;
 let cached: { key: string; at: number; ttl: number; body: string } | undefined;
+const inFlight = new Map<string, Promise<LlmsFullData>>();
 
 /** Tests call this between runtime stubs; production keeps one snapshot per API origin. */
 export function resetLlmsFullCache() {
   cached = undefined;
+  inFlight.clear();
+}
+
+function loadCatalogOnce(key: string, event: Parameters<typeof publicApi>[0]): Promise<LlmsFullData> {
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const work = loadCatalog(event).finally(() => inFlight.delete(key));
+  inFlight.set(key, work);
+  return work;
 }
 
 async function loadCatalog(event: Parameters<typeof publicApi>[0]): Promise<LlmsFullData> {
@@ -70,7 +80,7 @@ export default defineEventHandler(async event => {
   } else {
     let data = EMPTY_LLMS_FULL_DATA;
     try {
-      data = await loadCatalog(event);
+      data = await loadCatalogOnce(key, event);
     } catch {
       // A catalog outage keeps the last good snapshot; without one, the stable site sections still answer.
       if (cached?.key === key) {

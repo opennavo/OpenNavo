@@ -150,7 +150,7 @@ func (s *SizeService) Run(ctx context.Context, id int64) (map[string]any, error)
 		return nil, err
 	}
 	if changed && s.Store.Redis != nil {
-		if err := cache.PublishInvalidation(ctx, s.Store.Redis, "c:*"); err != nil {
+		if err := cache.PublishInvalidation(ctx, s.Store.Redis, cache.PackagePatterns(p.Kind, p.Token)...); err != nil {
 			return nil, err
 		}
 	}

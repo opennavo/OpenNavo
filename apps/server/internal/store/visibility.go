@@ -2,15 +2,151 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"sync"
+	"time"
 
 	"gorm.io/gorm"
 )
 
-func (s *Store) VisibilityGeneration(ctx context.Context) (int64, error) {
+type visBatch struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	aborted bool
+	waiters int
+	val     int64
+	err     error
+}
+
+// visibilityBatcher coalesces concurrent VisibilityGeneration reads per DB handle
+// while preserving strict linearizability: a caller arriving while an earlier query
+// is already in flight never receives that pre-arrival snapshot, and instead joins
+// a single follow-up (`next`) batch executed immediately after `active` completes.
+type visibilityBatcher struct {
+	mu     sync.Mutex
+	active *visBatch
+	next   *visBatch
+}
+
+var visibilityBatchers sync.Map // map[string]*visibilityBatcher
+
+func batcherForKey(key string) *visibilityBatcher {
+	if existing, ok := visibilityBatchers.Load(key); ok {
+		return existing.(*visibilityBatcher)
+	}
+	created := &visibilityBatcher{}
+	actual, _ := visibilityBatchers.LoadOrStore(key, created)
+	return actual.(*visibilityBatcher)
+}
+
+func (b *visibilityBatcher) do(ctx context.Context, queryFn func(context.Context) (int64, error)) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	b.mu.Lock()
+	var batch *visBatch
+	if b.active == nil {
+		baseCtx := context.WithoutCancel(ctx)
+		qCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		batch = &visBatch{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		b.active = batch
+		b.mu.Unlock()
+		go b.run(baseCtx, qCtx, batch, queryFn)
+	} else {
+		if b.next == nil {
+			b.next = &visBatch{
+				done: make(chan struct{}),
+			}
+		}
+		batch = b.next
+		batch.waiters++
+		b.mu.Unlock()
+	}
+
+	select {
+	case <-batch.done:
+		return batch.val, batch.err
+	case <-ctx.Done():
+		b.mu.Lock()
+		select {
+		case <-batch.done:
+			b.mu.Unlock()
+			return 0, ctx.Err()
+		default:
+		}
+		batch.waiters--
+		if batch.waiters == 0 {
+			batch.aborted = true
+			if b.next == batch {
+				b.next = nil
+			} else if batch.cancel != nil {
+				batch.cancel()
+			}
+		}
+		b.mu.Unlock()
+		return 0, ctx.Err()
+	}
+}
+
+func (b *visibilityBatcher) run(
+	baseCtx context.Context,
+	qCtx context.Context,
+	batch *visBatch,
+	queryFn func(context.Context) (int64, error),
+) {
+	for {
+		val, err := queryFn(qCtx)
+		if batch.cancel != nil {
+			batch.cancel()
+		}
+
+		b.mu.Lock()
+		batch.val, batch.err = val, err
+		close(batch.done)
+
+		if b.next == nil || b.next.waiters == 0 || b.next.aborted {
+			b.next = nil
+			b.active = nil
+			b.mu.Unlock()
+			return
+		}
+		batch = b.next
+		b.next = nil
+		b.active = batch
+		var cancel context.CancelFunc
+		qCtx, cancel = context.WithTimeout(baseCtx, 5*time.Second)
+		batch.cancel = cancel
+		b.mu.Unlock()
+	}
+}
+
+func (s *Store) queryVisibilityGeneration(ctx context.Context) (int64, error) {
 	var generation int64
 	err := s.DB.WithContext(ctx).Raw("SELECT generation FROM catalog_visibility WHERE id=true").Scan(&generation).Error
 	return generation, err
+}
+
+func (s *Store) VisibilityGeneration(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if s.DB == nil {
+		return 0, gorm.ErrInvalidDB
+	}
+	pool := resolveConnPool(s.DB)
+	if _, inTx := pool.(gorm.TxCommitter); inTx || pool == nil {
+		return s.queryVisibilityGeneration(ctx)
+	}
+	key := fmt.Sprintf("%p", pool)
+	if sqlDB, err := s.DB.DB(); err == nil && sqlDB != nil {
+		key = fmt.Sprintf("%p", sqlDB)
+	}
+	return batcherForKey(key).do(ctx, s.queryVisibilityGeneration)
 }
 
 type SnapshotVisibility struct {

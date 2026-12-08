@@ -1,5 +1,6 @@
 import { loadShedConfig, loadShedState } from '../utils/loadShed';
-import { warmSitemaps } from '../utils/sitemapWarmup';
+import { cacheBuildIdentity } from '../utils/pageCache';
+import { acquireRedisWarmupLock, warmSitemaps } from '../utils/sitemapWarmup';
 
 export default defineNitroPlugin(nitroApp => {
   if (import.meta.dev || import.meta.prerender || process.env.OPENNAVO_SITEMAP_WARMUP === 'false') return;
@@ -20,6 +21,14 @@ export default defineNitroPlugin(nitroApp => {
       {
         signal: controller.signal,
         includeVersions: async () => (await settings()).pages.versionsSitemap,
+        acquireLock:
+          typeof config.redisUrl === 'string' && config.redisUrl
+            ? () =>
+                acquireRedisWarmupLock(
+                  String(config.redisUrl),
+                  `${cacheBuildIdentity(config).namespace}:sitemap-warmup:lock`
+                )
+            : undefined,
         ready: async signal => {
           const url = new URL('/readyz', config.apiBaseInternal || config.public.apiBase);
           const response = await globalThis.fetch(url, { signal, redirect: 'manual' });

@@ -2,6 +2,11 @@ import { ApiError, unwrap } from '@opennavo/api';
 import type { PublicComponents } from '@opennavo/api';
 import { isValidToken } from '@opennavo/shared';
 import type { PackageKind } from '@opennavo/shared';
+import {
+  getCachedPackageLookup,
+  setCachedPackageKind,
+  setCachedPackageMissing
+} from '../../shared/utils/packageLookupCache';
 import { slimPackage } from '~/utils/packageFacts';
 import { PACKAGE_SUBPAGES, packagePath } from '~/utils/packageView';
 import { withVariantNames } from '~/utils/seoTitles';
@@ -31,8 +36,27 @@ export async function usePackage(kind: PackageKind) {
   if (!isValidToken(token.value))
     throw createError({ statusCode: 404, statusMessage: 'Package not found', fatal: true });
 
-  // Kinds a token may belong to on this route, in lookup order.
-  const kinds: PackageKind[] = kind === 'cask' ? ['cask', 'link'] : [kind];
+  const runtimeConfig = import.meta.server ? useRuntimeConfig() : undefined;
+  const apiBase = runtimeConfig ? String(runtimeConfig.apiBaseInternal || runtimeConfig.public.apiBase || '') : '';
+  const userAgent = import.meta.server && event ? String(event.node.req.headers['user-agent'] ?? '') : '';
+  // Multi-replica production uses shared Redis page cache (`redisUrl`), while `/cache/invalidate` hits
+  // a single replica and `/cache/probe` sends `OpenNavo-Probe`. Never serve or store cross-request
+  // in-process negative 404s when shared Redis is active or during a probe, preventing a sibling
+  // replica's stale negative entry from skipping warmup or dropping valid shared Redis page cache.
+  const allowNegativeCache = import.meta.server && !runtimeConfig?.redisUrl && !userAgent.includes('OpenNavo-Probe');
+
+  const cachedLookup = import.meta.server ? getCachedPackageLookup(apiBase, kind, token.value) : undefined;
+  if (allowNegativeCache && cachedLookup?.state === 'missing') {
+    throw createError({ statusCode: 404, statusMessage: 'Package not found', fatal: true });
+  }
+
+  // Kinds a token may belong to on this route, in lookup order (preferring cached link resolution).
+  const kinds: PackageKind[] =
+    kind === 'cask'
+      ? cachedLookup?.state === 'kind' && cachedLookup.kind === 'link'
+        ? ['link', 'cask']
+        : ['cask', 'link']
+      : [kind];
   const isNotFound = (error: unknown) => error instanceof ApiError && (error.isNotFound || error.status === 404);
 
   const result = await useAsyncData(
@@ -40,9 +64,13 @@ export async function usePackage(kind: PackageKind) {
     async () => {
       for (const candidate of kinds) {
         try {
-          return await unwrap(
+          const detail = await unwrap(
             api.GET('/packages/{kind}/{token}', { params: { path: { kind: candidate, token: token.value } } })
           );
+          if (import.meta.server && kind === 'cask') {
+            setCachedPackageKind(apiBase, kind, token.value, candidate);
+          }
+          return detail;
         } catch (error) {
           // Convert business 404s into page 404s; other errors remain retryable page states.
           if (!isNotFound(error)) throw error;
@@ -61,18 +89,19 @@ export async function usePackage(kind: PackageKind) {
       useAsyncData(
         () => `package-lifecycle:${kind}:${token.value}:${locale.value}`,
         async () => {
-          for (const candidate of kinds) {
-            const value = await unwrap(
-              api.GET('/packages/{kind}/{token}/lifecycle', {
-                params: { path: { kind: candidate, token: token.value } }
+          const values = await Promise.all(
+            kinds.map(candidate =>
+              unwrap(
+                api.GET('/packages/{kind}/{token}/lifecycle', {
+                  params: { path: { kind: candidate, token: token.value } }
+                })
+              ).catch((error: unknown) => {
+                if (isNotFound(error)) return null;
+                throw error;
               })
-            ).catch((error: unknown) => {
-              if (isNotFound(error)) return null;
-              throw error;
-            });
-            if (value) return value;
-          }
-          return null;
+            )
+          );
+          return values.find(Boolean) ?? null;
         }
       )
     );
@@ -88,6 +117,9 @@ export async function usePackage(kind: PackageKind) {
       removed.value = withVariantNames(value.removed);
       if (event) setResponseStatus(event, 410);
     } else {
+      if (allowNegativeCache && value === null) {
+        setCachedPackageMissing(apiBase, kind, token.value);
+      }
       throw createError({ statusCode: 404, statusMessage: 'Package not found', fatal: true });
     }
   }

@@ -73,6 +73,7 @@ fn scan(
         })
         .cloned()
         .collect();
+    let active_names: Vec<String> = all.iter().map(|a| rules::normalize(&a.app.name)).collect();
     let mut candidates = Vec::new();
     let mut orphan_services = BTreeSet::new();
     // A missing launchd executable is stronger evidence than a reverse-DNS filename alone.
@@ -134,6 +135,7 @@ fn scan(
         all,
         references,
         flag,
+        emit_progress: true,
         last_progress: Instant::now(),
         used: Default::default(),
         pending_sizes: vec![],
@@ -224,10 +226,10 @@ fn scan(
                 continue;
             };
             // Keep installed application name/vendor directories out of orphan suggestions too.
-            if builder
-                .all
+            let normalized_name = rules::normalize(&name);
+            if active_names
                 .iter()
-                .any(|a| rules::normalize(&name).contains(&rules::normalize(&a.app.name)))
+                .any(|app_name| normalized_name.contains(app_name.as_str()))
             {
                 continue;
             }

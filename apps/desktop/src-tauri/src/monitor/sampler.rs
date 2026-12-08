@@ -31,6 +31,68 @@ pub struct Publication {
     pub alerts: Vec<HealthIssue>,
 }
 pub type Sink = Arc<dyn Fn(Publication) + Send + Sync>;
+fn scalar_menu_sample(s: &MonitorSample) -> MonitorSample {
+    MonitorSample {
+        at: s.at,
+        cpu: CpuSample {
+            usage: s.cpu.usage,
+            user: s.cpu.user,
+            system: s.cpu.system,
+            cores: Vec::new(),
+            load: s.cpu.load,
+            power_watts: None,
+        },
+        gpu: s.gpu.clone(),
+        memory: s.memory.clone(),
+        disk: DiskSample {
+            volumes: Vec::new(),
+            read_bytes_per_sec: s.disk.read_bytes_per_sec,
+            write_bytes_per_sec: s.disk.write_bytes_per_sec,
+            devices: None,
+        },
+        network: NetworkSample {
+            interface: None,
+            kind: s.network.kind,
+            local_ip: None,
+            down_bytes_per_sec: s.network.down_bytes_per_sec,
+            up_bytes_per_sec: s.network.up_bytes_per_sec,
+            total_down_bytes: s.network.total_down_bytes,
+            total_up_bytes: s.network.total_up_bytes,
+        },
+        battery: None,
+        sensors: s.sensors.clone(),
+        fans: s.fans.clone(),
+        processes: None,
+        process_groups: None,
+        process_disk_pending: false,
+        process_network_pending: false,
+        process_count: 0,
+        cpu_breakdown: None,
+        health: Health {
+            level: s.health.level,
+            issues: Vec::new(),
+        },
+    }
+}
+
+fn menu_sparkline_history(
+    history: &std::collections::VecDeque<MonitorSample>,
+    menu_due: bool,
+    menu: &MonitorMenuBar,
+) -> Vec<MonitorSample> {
+    if !menu_due || menu.combined {
+        return Vec::new();
+    }
+    let needs_history = menu.enabled().into_iter().any(|m| {
+        !matches!(m, MonitorModule::Disk | MonitorModule::Battery)
+            && matches!(menu.item(m).style, MenuBarStyle::Line | MenuBarStyle::Bars)
+    });
+    if !needs_history {
+        return Vec::new();
+    }
+    let skip = history.len().saturating_sub(30);
+    history.iter().skip(skip).map(scalar_menu_sample).collect()
+}
 const PROBE_INTERVAL_MS: u64 = 30_000;
 const PROBE_ATTEMPTS: u8 = 3;
 const FAN_SAMPLE_INTERVAL_MS: u64 = 5000;
@@ -592,13 +654,17 @@ impl Sampler {
     }
     pub fn presentation(&self) -> Result<Publication, AppError> {
         let state = self.lock()?;
+        let mut sample = state.engine.latest.clone();
+        sample.processes = None;
+        sample.process_groups = None;
+        let history = menu_sparkline_history(&state.engine.history, true, &state.menu);
         Ok(Publication {
-            sample: state.engine.latest.clone(),
+            sample,
             available: state.engine.available.clone(),
             menu: state.menu.clone(),
             windows: vec![],
             menu_due: true,
-            history: state.engine.history.iter().cloned().collect(),
+            history,
             alerts: vec![],
         })
     }
@@ -858,13 +924,14 @@ impl Sampler {
             .filter(|(label, _)| !state.hidden.contains(label))
             .map(|(label, _)| label.clone())
             .collect();
+        let history = menu_sparkline_history(&state.engine.history, menu_due, &state.menu);
         Ok(Some(Publication {
             sample,
             available: state.engine.available.clone(),
             menu: state.menu.clone(),
             windows: windows.into_iter().collect(),
             menu_due,
-            history: state.engine.history.iter().cloned().collect(),
+            history,
             alerts,
         }))
     }

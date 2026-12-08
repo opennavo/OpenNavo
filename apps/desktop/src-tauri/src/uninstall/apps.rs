@@ -22,7 +22,7 @@ pub fn stable_id(path: &Path) -> String {
 
 /// The bundle directory and its Info.plist. Updates replace one or both, so an unchanged key means cached probe
 /// results and the measured size still describe the app.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BundleKey {
     device: u64,
     inode: u64,
@@ -58,11 +58,41 @@ impl BundleKey {
 }
 
 /// Probe results of one bundle, reused while its key stays the same.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Probed {
     key: BundleKey,
     identity: Identity,
     receipts: Vec<Receipt>,
+}
+
+const MAX_PERSISTED_PROBES: usize = 512;
+const MAX_PERSISTED_RECEIPT_FILES: usize = 10_000;
+const MAX_PERSISTED_PROBE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn load_probe_cache(database: &crate::db::Database) -> HashMap<PathBuf, Probed> {
+    database
+        .meta("app_probes_v1")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<(PathBuf, Probed)>>(&raw).ok())
+        .map(|entries| entries.into_iter().take(MAX_PERSISTED_PROBES).collect())
+        .unwrap_or_default()
+}
+
+fn save_probe_cache(database: &crate::db::Database, probed: &HashMap<PathBuf, Probed>) {
+    let entries: Vec<(&PathBuf, &Probed)> = probed
+        .iter()
+        .filter(|(_, entry)| {
+            entry.receipts.iter().map(|r| r.files.len()).sum::<usize>()
+                <= MAX_PERSISTED_RECEIPT_FILES
+        })
+        .take(MAX_PERSISTED_PROBES)
+        .collect();
+    if let Ok(encoded) = serde_json::to_string(&entries)
+        && encoded.len() <= MAX_PERSISTED_PROBE_BYTES
+    {
+        let _ = database.set_meta("app_probes_v1", &encoded);
+    }
 }
 
 /// Catalog casks by the file names of their apps; rebuilt only when the catalog changes.
@@ -182,6 +212,15 @@ impl Engine {
             .values()
             .map(|a| a.app.clone())
             .collect())
+    }
+    pub(crate) fn ensure_enumerated(self: &Arc<Self>) -> Result<(), AppError> {
+        if !self.enumerated.load(Ordering::Acquire) {
+            let guard = self.refresh_lock.lock().map_err(super::poison)?;
+            if !self.enumerated.load(Ordering::Acquire) {
+                self.scan_apps(guard, LocalAppsChangedReason::Startup)?;
+            }
+        }
+        Ok(())
     }
     pub fn app(&self, id: &str) -> Result<CachedApp, AppError> {
         self.apps
@@ -315,8 +354,10 @@ impl Engine {
             HashMap::new()
         };
         let mut found = Vec::new();
+        let probe_missed = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             let cached = &cached;
+            let probe_missed = &probe_missed;
             let jobs: Vec<_> = path_values
                 .chunks(path_values.len().div_ceil(4).max(1))
                 .map(|chunk| {
@@ -343,6 +384,7 @@ impl Engine {
                                         (identity, hit.receipts.clone())
                                     }
                                     None => {
+                                        probe_missed.store(true, Ordering::Relaxed);
                                         let identity = self.probe.identity(&real);
                                         if real.file_name().is_some_and(|n| n == "Safari.app")
                                             || identity.bundle_id.as_deref()
@@ -606,6 +648,9 @@ impl Engine {
         *self.apps.lock().map_err(super::poison)? = records;
         self.enumerated.store(true, Ordering::Release);
         if cacheable {
+            if probe_missed.into_inner() || cached.len() != probed.len() {
+                save_probe_cache(&self.database, &probed);
+            }
             *self.probe_cache.lock().map_err(super::poison)? = probed;
         }
         {
@@ -682,6 +727,7 @@ impl Engine {
         };
         let mut announced = Instant::now();
         let mut pending = false;
+        let mut persisted_dirty = false;
         for (id, path) in targets {
             if self.generation.load(Ordering::Acquire) != generation {
                 return;
@@ -703,6 +749,7 @@ impl Engine {
                 && let Ok(mut sizes) = self.sizes.lock()
             {
                 sizes.insert(id, (key, bytes));
+                persisted_dirty = true;
             }
             if pending && announced.elapsed() >= Duration::from_secs(1) {
                 announced = Instant::now();
@@ -710,6 +757,13 @@ impl Engine {
                 (self.sink)(crate::events::CoreEvent::LocalApps(LocalAppsChanged {
                     reason: LocalAppsChangedReason::Measured,
                 }));
+            }
+        }
+        if persisted_dirty && let (Ok(apps), Ok(mut sizes)) = (self.apps.lock(), self.sizes.lock())
+        {
+            sizes.retain(|id, _| apps.contains_key(id));
+            if let Ok(encoded) = serde_json::to_string(&*sizes) {
+                let _ = self.database.set_meta("bundle_sizes_v1", &encoded);
             }
         }
         if pending {

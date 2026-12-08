@@ -80,3 +80,19 @@ async def test_release_notes_explain_unrecorded_versions(backend: Backend) -> No
     for text in (tools["release_write_notes"], guide):
         assert "package_versions" in text and "1002" in text
     assert "newest 100 commits" in tools["tap_package_add"]
+
+
+async def test_adapter_tool_reuses_precompiled_validator_without_mutating_caller_args(
+    backend: Backend,
+) -> None:
+    tool = await backend.server.get_tool("packages_search")
+    assert tool is not None
+    validator = getattr(tool, "_validator", None)
+    assert validator is not None
+    caller_args: dict[str, Any] = {"q": "zed", "locale": None}
+    async with Client(backend.server) as client:
+        first = await client.call_tool("packages_search", caller_args)
+        second = await client.call_tool("packages_search", caller_args)
+    assert not first.is_error and not second.is_error
+    assert getattr(tool, "_validator", None) is validator
+    assert caller_args == {"q": "zed", "locale": None}

@@ -3,11 +3,12 @@
 from collections.abc import Callable
 from typing import Any
 
+from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mcp.shared.exceptions import MCPError
 
 from opennavo_mcp.agent_client import AgentError, denied
-from opennavo_mcp.auth import CURRENT, Authenticator, Credential
+from opennavo_mcp.auth import CURRENT, Authenticator, Credential, VerifiedAccessToken
 from opennavo_mcp.tools.manifest import BY_NAME, RESOURCE_PERMISSIONS
 
 
@@ -19,10 +20,14 @@ class PermissionMiddleware(Middleware):
         self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]
     ) -> Any:
         cred = self.credentials()
-        try:
-            identity = await self.authenticator.authenticate(cred)
-        except AgentError as error:
-            raise MCPError(-32001, str(error)) from None
+        access_token = get_access_token()
+        if isinstance(access_token, VerifiedAccessToken) and access_token.verified[0] == cred:
+            identity = access_token.verified[1]
+        else:
+            try:
+                identity = await self.authenticator.authenticate(cred)
+            except AgentError as error:
+                raise MCPError(-32001, str(error)) from None
         marker = CURRENT.set((cred, identity))
         try:
             return await call_next(context)

@@ -165,6 +165,7 @@ onBeforeUnmount(() => {
   // Drop the page outlet before clearing pause, so a stale buffer is discarded instead of replayed.
   void store.unsubscribe('page');
   store.setPaused(false);
+  store.connections = [];
 });
 
 // Health summary (compact pill when Good; expandable banner when attention/critical or info issues exist)

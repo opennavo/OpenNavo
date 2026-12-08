@@ -39,8 +39,8 @@ pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CONNECTIONS: usize = 8;
 /// Internal protocol version.
 pub const RPC_VERSION: u64 = 1;
-/// Accept polling interval; keeps shutdown responsive without a self-pipe.
-const ACCEPT_POLL: Duration = Duration::from_millis(20);
+/// Fallback poll timeout only when a wakeup socket pair cannot be allocated.
+const ACCEPT_FALLBACK_POLL_MS: i32 = 250;
 
 /// Broker status surfaced by `mcp_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
@@ -110,6 +110,7 @@ struct Inner {
     path: Option<PathBuf>,
     error: Option<String>,
     stop: Option<Arc<AtomicBool>>,
+    wake: Option<UnixStream>,
     thread: Option<JoinHandle<()>>,
     connections: HashMap<u64, UnixStream>,
     sessions: HashSet<u64>,
@@ -137,6 +138,10 @@ pub struct Broker {
     write_generation: AtomicU64,
     /// Executable a socket peer must run before it may call write tools.
     trusted_client: Option<PathBuf>,
+    /// Cached executable path string for status reporting (avoids per-call syscalls).
+    command_path: Option<String>,
+    /// Cached volume case-sensitivity of the executable path.
+    case_sensitive: bool,
 }
 
 impl Broker {
@@ -148,6 +153,9 @@ impl Broker {
     /// Broker with the app-side read-tool implementation.
     pub fn with_host(data_dir: PathBuf, host: Option<Arc<dyn ToolHost>>) -> Self {
         let persisted = state::load(&data_dir);
+        let exe = std::env::current_exe().ok();
+        let command_path = exe.as_ref().map(|path| path.to_string_lossy().into_owned());
+        let case_sensitive = exe.as_deref().is_some_and(volume_case_sensitive);
         Self {
             data_dir,
             host,
@@ -160,7 +168,9 @@ impl Broker {
             writing: AtomicBool::new(false),
             write_generation: AtomicU64::new(0),
             // B1: clients run this same executable as `<app binary> mcp`.
-            trusted_client: std::env::current_exe().ok(),
+            trusted_client: exe,
+            command_path,
+            case_sensitive,
         }
     }
 
@@ -202,7 +212,6 @@ impl Broker {
     /// Current status for Settings and diagnostics.
     pub fn status(&self) -> McpStatus {
         let inner = self.lock();
-        let exe = std::env::current_exe().ok();
         McpStatus {
             enabled: inner.enabled,
             write_enabled: inner.enabled && inner.write_enabled,
@@ -212,8 +221,8 @@ impl Broker {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             error: inner.error.clone(),
-            command_path: exe.as_ref().map(|path| path.to_string_lossy().into_owned()),
-            case_sensitive: exe.as_deref().is_some_and(volume_case_sensitive),
+            command_path: self.command_path.clone(),
+            case_sensitive: self.case_sensitive,
         }
     }
 
@@ -275,11 +284,16 @@ impl Broker {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let (wake_read, wake_write) = match UnixStream::pair() {
+            Ok((r, w)) => (Some(r), Some(w)),
+            Err(_) => (None, None),
+        };
         inner.enabled = true;
         inner.running = true;
         inner.path = Some(resolved.path);
         inner.error = None;
         inner.stop = Some(stop.clone());
+        inner.wake = wake_write;
         inner.socket_id = Some(socket_id);
 
         let weak = Arc::downgrade(self);
@@ -287,7 +301,7 @@ impl Broker {
         let host = self.host.clone();
         match thread::Builder::new()
             .name("opennavo-mcp-broker".into())
-            .spawn(move || accept_loop(weak, listener, stop_thread, host))
+            .spawn(move || accept_loop(weak, listener, stop_thread, wake_read, host))
         {
             Ok(handle) => {
                 inner.thread = Some(handle);
@@ -298,6 +312,7 @@ impl Broker {
                 inner.running = false;
                 inner.path = None;
                 inner.stop = None;
+                inner.wake = None;
                 inner.socket_id = None;
                 let failure = BrokerError::io(error);
                 inner.error = Some(failure.to_string());
@@ -403,6 +418,8 @@ impl Broker {
         if let Some(stop) = inner.stop.take() {
             stop.store(true, Ordering::Release);
         }
+        // Closing the wakeup socket breaks poll(-1) immediately without periodic timer wakeups.
+        drop(inner.wake.take());
         inner.running = false;
         inner.path = None;
         for connection in inner.connections.values() {
@@ -449,8 +466,10 @@ fn accept_loop(
     weak: Weak<Broker>,
     listener: UnixListener,
     stop: Arc<AtomicBool>,
+    wake_read: Option<UnixStream>,
     host: Option<Arc<dyn ToolHost>>,
 ) {
+    use std::os::fd::AsRawFd;
     if let Err(error) = listener.set_nonblocking(true) {
         log::warn!("Local MCP accept loop unavailable: {error}");
         return;
@@ -493,12 +512,33 @@ fn accept_loop(
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL);
+                if let Some(wake) = &wake_read {
+                    let mut pfds = [
+                        nix::libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: nix::libc::POLLIN,
+                            revents: 0,
+                        },
+                        nix::libc::pollfd {
+                            fd: wake.as_raw_fd(),
+                            events: nix::libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let _ = unsafe { nix::libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                } else {
+                    let mut pfd = nix::libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: nix::libc::POLLIN,
+                        revents: 0,
+                    };
+                    let _ = unsafe { nix::libc::poll(&mut pfd, 1, ACCEPT_FALLBACK_POLL_MS) };
+                }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => {
                 log::warn!("Local MCP accept failed: {error}");
-                thread::sleep(ACCEPT_POLL);
+                thread::sleep(Duration::from_millis(100));
             }
         }
     }
@@ -1958,7 +1998,8 @@ mod tests {
                     },
                 )]),
                 derived: false,
-            },
+            }
+            .into(),
         );
     }
 

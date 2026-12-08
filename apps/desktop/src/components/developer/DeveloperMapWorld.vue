@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { WORLD_HEIGHT, WORLD_PATHS, WORLD_WIDTH } from '@opennavo/ui';
 import { developerPlaceName, type DeveloperMapPlace } from '@/composables/useDeveloperMap';
@@ -40,28 +40,128 @@ function project(lng: number, lat: number): [number, number] {
 }
 
 const topLabels = computed(() => [...visiblePlaces.value].sort((a, b) => metricValue(b) - metricValue(a)).slice(0, 6));
+const topPlaceKey = computed(() => topLabels.value[0]?.key ?? null);
 
-function labelPosition(place: DeveloperMapPlace) {
-  const [x, y] = project(place.lng, place.lat);
-  const end = x > 820;
-  return { x: x + (end ? -12 : 12), y: y + 4, anchor: end ? 'end' : 'start' };
+const projectedCities = computed(() => {
+  const num = number.value;
+  const loc = locale.value;
+  const devWord = t('developerMap.developers');
+  const appWord = t('developerMap.apps');
+  const sel = props.selected;
+  const topKey = topPlaceKey.value;
+  return visiblePlaces.value.map(place => {
+    const [x, y] = project(place.lng, place.lat);
+    const r = radius(place);
+    const name = developerPlaceName(place, loc);
+    return {
+      place,
+      transform: `translate(${x.toFixed(1)} ${y.toFixed(1)})`,
+      r,
+      haloR: r * 3.1,
+      pulseR: r + 3,
+      hitR: Math.max(r + 9, 16),
+      selected: sel === place.key,
+      isTop: place.key === topKey,
+      ariaLabel: `${name} · ${num.format(place.developers)} ${devWord} · ${num.format(place.apps)} ${appWord}`
+    };
+  });
+});
+
+const topLabelViews = computed(() => {
+  const num = number.value;
+  const loc = locale.value;
+  return topLabels.value.map(place => {
+    const [x, y] = project(place.lng, place.lat);
+    const end = x > 820;
+    return {
+      key: `label-${place.key}`,
+      x: (x + (end ? -12 : 12)).toFixed(1),
+      y: (y + 4).toFixed(1),
+      anchor: end ? 'end' : 'start',
+      name: developerPlaceName(place, loc),
+      count: num.format(metricValue(place))
+    };
+  });
+});
+
+const mapWidth = ref(0);
+let cachedLeft = 0;
+let cachedTop = 0;
+let hasCachedRect = false;
+let resizeObserver: ResizeObserver | null = null;
+let moveRafId: number | null = null;
+let pendingClientX = 0;
+let pendingClientY = 0;
+
+function refreshMapRect() {
+  const el = mapEl.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  cachedLeft = rect.left;
+  cachedTop = rect.top;
+  mapWidth.value = rect.width || el.clientWidth || 0;
+  hasCachedRect = rect.width > 0;
+}
+
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined' && mapEl.value) {
+    resizeObserver = new ResizeObserver(entries => {
+      const w = entries[0]?.contentRect.width ?? 0;
+      if (w > 0) mapWidth.value = w;
+      hasCachedRect = false;
+    });
+    resizeObserver.observe(mapEl.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (moveRafId != null) {
+    cancelAnimationFrame(moveRafId);
+    moveRafId = null;
+  }
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+});
+
+function cancelPendingMove() {
+  if (moveRafId != null) {
+    cancelAnimationFrame(moveRafId);
+    moveRafId = null;
+  }
+}
+
+function hideHover() {
+  cancelPendingMove();
+  hovered.value = null;
 }
 
 function show(place: DeveloperMapPlace, event: MouseEvent) {
-  const rect = mapEl.value?.getBoundingClientRect();
-  if (!rect) return;
-  hovered.value = { place, x: event.clientX - rect.left, y: event.clientY - rect.top };
+  cancelPendingMove();
+  refreshMapRect();
+  if (!mapEl.value) return;
+  hovered.value = { place, x: event.clientX - cachedLeft, y: event.clientY - cachedTop };
 }
 
 function move(event: MouseEvent) {
   if (!hovered.value) return;
-  const rect = mapEl.value?.getBoundingClientRect();
-  if (!rect) return;
-  hovered.value = { ...hovered.value, x: event.clientX - rect.left, y: event.clientY - rect.top };
+  pendingClientX = event.clientX;
+  pendingClientY = event.clientY;
+  if (moveRafId != null) return;
+  if (typeof requestAnimationFrame === 'undefined') {
+    if (!hasCachedRect) refreshMapRect();
+    hovered.value = { place: hovered.value.place, x: pendingClientX - cachedLeft, y: pendingClientY - cachedTop };
+    return;
+  }
+  moveRafId = requestAnimationFrame(() => {
+    moveRafId = null;
+    if (!hovered.value) return;
+    if (!hasCachedRect) refreshMapRect();
+    hovered.value = { place: hovered.value.place, x: pendingClientX - cachedLeft, y: pendingClientY - cachedTop };
+  });
 }
 
 const tipStyle = computed(() => {
-  const width = mapEl.value?.clientWidth ?? 0;
+  const width = mapWidth.value;
   return {
     left: `${Math.max(8, Math.min(width - 244, (hovered.value?.x ?? 0) + 14))}px`,
     top: `${Math.max(8, (hovered.value?.y ?? 0) - 18)}px`
@@ -99,41 +199,42 @@ function onKey(place: DeveloperMapPlace, event: KeyboardEvent) {
       </g>
       <g class="dm-cities">
         <g
-          v-for="place in visiblePlaces"
-          :key="place.key"
+          v-for="city in projectedCities"
+          :key="city.place.key"
+          v-memo="[city.place, city.selected, city.isTop, city.r, city.ariaLabel]"
           class="dm-city"
-          :class="{ 'is-selected': props.selected === place.key, 'is-top': place.key === topLabels[0]?.key }"
-          :transform="`translate(${project(place.lng, place.lat)[0].toFixed(1)} ${project(place.lng, place.lat)[1].toFixed(1)})`"
+          :class="{ 'is-selected': city.selected, 'is-top': city.isTop }"
+          :transform="city.transform"
           tabindex="0"
           role="button"
-          :aria-label="`${developerPlaceName(place, locale)} · ${number.format(place.developers)} ${t('developerMap.developers')} · ${number.format(place.apps)} ${t('developerMap.apps')}`"
-          :aria-pressed="props.selected === place.key"
-          @click="choose(place)"
-          @keydown="onKey(place, $event)"
-          @mouseenter="show(place, $event)"
+          :aria-label="city.ariaLabel"
+          :aria-pressed="city.selected"
+          @click="choose(city.place)"
+          @keydown="onKey(city.place, $event)"
+          @mouseenter="show(city.place, $event)"
           @mousemove="move"
-          @mouseleave="hovered = null"
-          @focus="hovered = null"
+          @mouseleave="hideHover"
+          @focus="hideHover"
         >
           <g class="dm-city-scale">
-            <circle class="dm-halo" :r="radius(place) * 3.1" />
-            <circle class="dm-pulse" :r="radius(place) + 3" />
-            <circle class="dm-dot" :r="radius(place)" />
-            <circle class="dm-hit" :r="Math.max(radius(place) + 9, 16)" />
+            <circle class="dm-halo" :r="city.haloR" />
+            <circle class="dm-pulse" :r="city.pulseR" />
+            <circle class="dm-dot" :r="city.r" />
+            <circle class="dm-hit" :r="city.hitR" />
           </g>
         </g>
       </g>
       <g class="dm-labels" aria-hidden="true">
         <text
-          v-for="place in topLabels"
-          :key="`label-${place.key}`"
+          v-for="lbl in topLabelViews"
+          :key="lbl.key"
           class="dm-label"
-          :x="labelPosition(place).x.toFixed(1)"
-          :y="labelPosition(place).y.toFixed(1)"
-          :text-anchor="labelPosition(place).anchor"
+          :x="lbl.x"
+          :y="lbl.y"
+          :text-anchor="lbl.anchor"
         >
-          {{ developerPlaceName(place, locale) }}
-          <tspan class="count" dx="5">{{ number.format(metricValue(place)) }}</tspan>
+          {{ lbl.name }}
+          <tspan class="count" dx="5">{{ lbl.count }}</tspan>
         </text>
       </g>
     </svg>
@@ -220,20 +321,17 @@ function onKey(place: DeveloperMapPlace, event: KeyboardEvent) {
   overflow: visible;
 }
 
+.dm-land,
+.dm-graticule {
+  pointer-events: none;
+}
+
 .dm-land {
   fill: var(--dm-land);
   stroke: var(--dm-stroke);
   stroke-width: 0.65;
   stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
-  transition:
-    fill 180ms ease,
-    stroke 180ms ease;
-}
-
-.dm-land:hover {
-  fill: var(--dm-land-hover);
-  stroke: var(--dm-stroke-hover);
 }
 
 .dm-city {

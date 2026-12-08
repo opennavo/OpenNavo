@@ -94,6 +94,9 @@ func (s *Service) trigger(ctx context.Context, op string, in Input) (any, error)
 		if result.RowsAffected == 0 {
 			return nil, fail(domain.CodeInvalidState)
 		}
+		if agentTransaction(ctx) {
+			store.MarkOutboxQueued(ctx, st.DB)
+		}
 		return nil, nil
 	})
 	if err != nil {
@@ -102,8 +105,9 @@ func (s *Service) trigger(ctx context.Context, op string, in Input) (any, error)
 	if boolean(in.Params, "dryrun") || agentTransaction(ctx) {
 		return result, nil
 	}
-	if taskType == "catalog:sync" && op == "ResyncPackage" {
+	if taskType == "catalog:sync" && op == "ResyncPackage" && s.Store.Redis != nil {
 		if err := s.Store.Redis.Del(ctx, "etag:homebrew:cask", "etag:homebrew:formula").Err(); err != nil {
+			s.Store.NotifyOutbox(ctx)
 			return nil, err
 		}
 	}
@@ -122,6 +126,7 @@ func (s *Service) trigger(ctx context.Context, op string, in Input) (any, error)
 		return jobs.OutboxDeliveryError(typ, err)
 	})
 	if err != nil {
+		s.Store.NotifyOutbox(ctx)
 		return nil, err
 	}
 	if duplicate {

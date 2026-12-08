@@ -11,6 +11,7 @@ import (
 
 	"github.com/opennavo/opennavo/server/internal/content"
 	"github.com/opennavo/opennavo/server/internal/domain"
+	"github.com/opennavo/opennavo/server/internal/store"
 	"gorm.io/gorm"
 )
 
@@ -32,9 +33,12 @@ var errControlPreview = errors.New("agent write preview rollback")
 // Control runs fn once per owner and idempotency key and replays its recorded
 // result for an identical retry. A dry run always rolls fn back and records
 // nothing. The key lock serializes a retry until the original commits.
-func Control(ctx context.Context, db *gorm.DB, owner, operation, key string, payload any, dry bool, fn func(*gorm.DB) (any, error)) (any, error) {
+func Control(ctx context.Context, st *store.Store, owner, operation, key string, payload any, dry bool, fn func(*gorm.DB) (any, error)) (any, error) {
 	if owner == "" || len(key) < 8 || len(key) > 200 || strings.TrimSpace(key) != key || strings.ContainsAny(key, "\r\n\x00") {
 		return nil, ErrInvalid
+	}
+	if st == nil || st.DB == nil {
+		return nil, gorm.ErrInvalidDB
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -42,7 +46,9 @@ func Control(ctx context.Context, db *gorm.DB, owner, operation, key string, pay
 	}
 	hash := Hash(raw)
 	var result any
-	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	txCtx, finish := store.WithOutboxPending(ctx, st.DB)
+	err = st.DB.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
+		tx = tx.WithContext(txCtx)
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", "agent-write:control:"+owner+":"+key).Error; err != nil {
 			return err
 		}
@@ -76,9 +82,11 @@ func Control(ctx context.Context, db *gorm.DB, owner, operation, key string, pay
 		}
 		return tx.Exec("INSERT INTO agent_write_controls(owner,idempotency_key,operation,request_hash,result) VALUES(?,?,?,?,?::jsonb)", owner, key, operation, hash, string(encoded)).Error
 	})
+	committed := err == nil
 	if errors.Is(err, errControlPreview) {
 		err = nil
 	}
+	finish(committed, func() { st.NotifyOutbox(ctx) })
 	return result, err
 }
 

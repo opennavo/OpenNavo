@@ -1,12 +1,13 @@
-import { ref } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import type { CatalogStatus, CategoryItem } from '@/ipc/bindings';
 import { commands, unwrap } from '@/ipc/client';
 
 /** Local catalog (06 §7): sync state, categories, and revision counter; text sync also triggers page rereads. */
 export const useCatalogStore = defineStore('catalog', () => {
-  const status = ref<CatalogStatus | null>(null);
-  const categories = ref<CategoryItem[]>([]);
+  const status = shallowRef<CatalogStatus | null>(null);
+  const categories = shallowRef<CategoryItem[]>([]);
+  const categoryBySlug = computed(() => new Map(categories.value.map(entry => [entry.slug, entry])));
   let categorySequence = 0;
   const revision = ref(0);
 
@@ -30,5 +31,5 @@ export const useCatalogStore = defineStore('catalog', () => {
     }
   }
 
-  return { status, categories, revision, loadStatus, loadCategories, sync };
+  return { status, categories, categoryBySlug, revision, loadStatus, loadCategories, sync };
 });

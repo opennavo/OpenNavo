@@ -52,7 +52,7 @@ pub struct Engine {
     pub max_tree_nodes: usize,
     pub(crate) scan_slots: std::sync::Mutex<usize>,
     pub(crate) scan_ready: std::sync::Condvar,
-    pub(crate) reports: Mutex<HashMap<String, Entry>>,
+    pub(crate) reports: Mutex<HashMap<String, Arc<Entry>>>,
     requests: Mutex<HashMap<String, (Arc<AtomicBool>, String)>>,
     pub(crate) operation: Mutex<()>,
     consumed: Mutex<std::collections::HashSet<String>>,
@@ -109,7 +109,7 @@ impl Engine {
             consumed: Mutex::new(Default::default()),
         })
     }
-    pub fn cached(&self, id: &str, time: i64) -> Result<Entry, AppError> {
+    pub fn cached(&self, id: &str, time: i64) -> Result<Arc<Entry>, AppError> {
         self.reports
             .lock()
             .map_err(poison)?
@@ -164,7 +164,7 @@ impl Engine {
         &self,
         target: Option<&TaskTarget>,
         options: &TaskOptions,
-    ) -> Result<Entry, AppError> {
+    ) -> Result<Arc<Entry>, AppError> {
         let id = options.plan_id.as_deref().ok_or_else(cached_error)?;
         if target
             != Some(&TaskTarget {
@@ -277,18 +277,28 @@ impl Engine {
 
         let retry_id = uuid::Uuid::now_v7().to_string();
         let wanted: std::collections::BTreeSet<_> = ids.iter().cloned().collect();
-        let mut derived = current.clone();
-        derived.report.report_id = retry_id.clone();
-        derived.items.retain(|id, _| wanted.contains(id));
-        if derived.items.len() != ids.len() {
+        let items: BTreeMap<String, EntryItem> = ids
+            .iter()
+            .filter_map(|id| {
+                current.items.get(id).map(|entry| {
+                    let mut cloned = entry.clone();
+                    trash_only(&mut cloned.item);
+                    (id.clone(), cloned)
+                })
+            })
+            .collect();
+        if items.len() != ids.len() {
             return Err(AppError::new("E_INVALID_ARG", "trash_retry_item"));
         }
+        let mut derived = Entry {
+            category_millis: current.category_millis.clone(),
+            report: current.report.clone(),
+            items,
+            derived: true,
+        };
+        derived.report.report_id = retry_id.clone();
         // The confirmation window, the digest and the executor all read `items`; the report's copy is only for
         // display, so both carry the Trash-only decision.
-        derived
-            .items
-            .values_mut()
-            .for_each(|entry| trash_only(&mut entry.item));
         for category in &mut derived.report.categories {
             for group in &mut category.groups {
                 group.items.retain(|item| wanted.contains(&item.id));
@@ -297,11 +307,10 @@ impl Engine {
         }
         // Drops the rows that are not part of this retry and recounts the category bytes.
         reconcile(&mut derived);
-        derived.derived = true;
         self.reports
             .lock()
             .map_err(poison)?
-            .insert(retry_id.clone(), derived);
+            .insert(retry_id.clone(), Arc::new(derived));
         Ok(retry_id)
     }
     /// Queue a confirmed cleanup: under the same lock as [`Self::enqueue`], the selection must still
@@ -385,9 +394,10 @@ impl Engine {
 /// The cached scan the stored summary is rebuilt from: the newest one taken from the disk. A plan derived from a
 /// scan (the Trash-only retry of skipped items) is ignored — it holds the same `scanned_at` and only a handful of
 /// rows, so it would win the tie and write a summary that reports almost nothing as reclaimable.
-pub(crate) fn latest_scan(reports: &HashMap<String, Entry>) -> Option<&Entry> {
+pub(crate) fn latest_scan(reports: &HashMap<String, Arc<Entry>>) -> Option<&Entry> {
     reports
         .values()
+        .map(Arc::as_ref)
         .filter(|entry| !entry.derived)
         .max_by_key(|entry| entry.report.scanned_at)
 }
@@ -400,28 +410,39 @@ fn trash_only(item: &mut CleanupItem) {
 /// A middle-tier project lists a whole `target` and its leaves. Only one side can be selected, so totals must not
 /// add a child to its parent.
 fn disjoint<'a>(items: impl Iterator<Item = &'a CleanupItem>) -> Vec<&'a CleanupItem> {
-    let mut sorted: Vec<&CleanupItem> = items.collect();
-    sorted.sort_by_key(|item| item.path.len());
-    let mut kept: Vec<&CleanupItem> = vec![];
-    for item in sorted {
-        // Tool commands (`brew cleanup`, Docker prune) have no path; treating "" as a parent would swallow every
-        // other row.
-        if item.kind == CleanupItemKind::Command || item.path.is_empty() {
-            kept.push(item);
-            continue;
-        }
-        let path = std::path::Path::new(&item.path);
-        if kept.iter().any(|parent| {
-            parent.kind != CleanupItemKind::Command
-                && !parent.path.is_empty()
-                && path != std::path::Path::new(&parent.path)
-                && path.starts_with(&parent.path)
-        }) {
-            continue;
-        }
-        kept.push(item);
+    let sorted: Vec<&CleanupItem> = items.collect();
+    if sorted.len() <= 1 {
+        return sorted;
     }
-    kept
+    let mut keep = vec![true; sorted.len()];
+    // Tool commands (`brew cleanup`, Docker prune) have no path; treating "" as a parent would swallow every
+    // other row.
+    let mut by_path: Vec<(&Path, usize)> = sorted
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            (item.kind != CleanupItemKind::Command && !item.path.is_empty())
+                .then_some((Path::new(item.path.as_str()), idx))
+        })
+        .collect();
+    by_path.sort_by(|a, b| a.0.cmp(b.0));
+    let mut active_ancestor: Option<&Path> = None;
+    for (path, idx) in by_path {
+        match active_ancestor {
+            Some(anc) if path == anc => {}
+            Some(anc) if path.starts_with(anc) => {
+                keep[idx] = false;
+            }
+            _ => {
+                active_ancestor = Some(path);
+            }
+        }
+    }
+    sorted
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| keep[idx].then_some(item))
+        .collect()
 }
 fn summary(report: &CleanupReport) -> CleanupSummary {
     CleanupSummary {
@@ -537,12 +558,12 @@ mod expiry_tests {
         };
         engine.reports.lock().unwrap().insert(
             report.report_id.clone(),
-            Entry {
+            Arc::new(Entry {
                 category_millis: BTreeMap::new(),
                 report,
                 items: BTreeMap::new(),
                 derived: false,
-            },
+            }),
         );
         assert_eq!(
             engine
@@ -612,7 +633,7 @@ mod expiry_tests {
         };
         queue.cleanup_engine.reports.lock().unwrap().insert(
             "report".into(),
-            Entry {
+            Arc::new(Entry {
                 category_millis: BTreeMap::new(),
                 report,
                 derived: false,
@@ -660,7 +681,7 @@ mod expiry_tests {
                         ),
                     ),
                 ]),
-            },
+            }),
         );
         queue
     }
@@ -713,12 +734,7 @@ mod expiry_tests {
             .validate_task(task.target.as_ref(), &task.options)
             .unwrap();
         // The cached item now points somewhere else: the task refuses before removing anything.
-        engine
-            .reports
-            .lock()
-            .unwrap()
-            .get_mut("report")
-            .unwrap()
+        Arc::make_mut(engine.reports.lock().unwrap().get_mut("report").unwrap())
             .items
             .get_mut("a")
             .unwrap()

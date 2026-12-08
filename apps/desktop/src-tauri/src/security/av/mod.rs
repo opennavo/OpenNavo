@@ -38,7 +38,7 @@ impl Config {
             helpers,
             database: data.join("av/db"),
             runtime: data.join("av/run"),
-            idle: Duration::from_secs(300),
+            idle: Duration::from_secs(60),
         }
     }
 }
@@ -89,6 +89,7 @@ pub struct Engine {
     settings: Arc<RwLock<Settings>>,
     sink: EventSink,
     daemon: Mutex<Option<Daemon>>,
+    daemon_wake: std::sync::Condvar,
     scan_serial: Mutex<()>,
     active: AtomicUsize,
     stopped: AtomicBool,
@@ -215,6 +216,7 @@ impl Engine {
             settings,
             sink,
             daemon: Mutex::new(None),
+            daemon_wake: std::sync::Condvar::new(),
             scan_serial: Mutex::new(()),
             active: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -226,30 +228,51 @@ impl Engine {
         let weak = Arc::downgrade(&engine);
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_millis(250));
                 let Some(engine) = weak.upgrade() else {
                     break;
                 };
-                let resident = engine
-                    .settings
-                    .read()
-                    .map(|s| s.av_keep_resident)
-                    .unwrap_or(false);
-                if let Ok(mut d) = engine.daemon.lock()
-                    && let Some(daemon) = d.as_mut()
-                {
-                    let exited = daemon.child.try_wait().ok().flatten().is_some();
-                    if exited
-                        || (!resident
-                            && engine.active.load(Ordering::Acquire) == 0
-                            && daemon.last_used.elapsed() >= engine.config.idle)
-                    {
-                        protocol::shutdown(&daemon.socket.path());
-                        *d = None;
-                        (engine.sink)(CoreEvent::SecurityChanged(SecurityChanged {
-                            reason: SecurityChangeReason::Engine,
-                        }));
+                if engine.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut reaped = false;
+                if let Ok(mut d) = engine.daemon.lock() {
+                    if engine.stopped.load(Ordering::Acquire) {
+                        break;
                     }
+                    if let Some(daemon) = d.as_mut() {
+                        let resident = engine
+                            .settings
+                            .read()
+                            .map(|s| s.av_keep_resident)
+                            .unwrap_or(false);
+                        let exited = daemon.child.try_wait().ok().flatten().is_some();
+                        if exited
+                            || (!resident
+                                && engine.active.load(Ordering::Acquire) == 0
+                                && daemon.last_used.elapsed() >= engine.config.idle)
+                        {
+                            protocol::shutdown(&daemon.socket.path());
+                            *d = None;
+                            reaped = true;
+                        } else {
+                            let check_every = engine
+                                .config
+                                .idle
+                                .min(Duration::from_secs(1))
+                                .max(Duration::from_millis(50));
+                            let _ = engine.daemon_wake.wait_timeout(d, check_every);
+                        }
+                    } else {
+                        // Sleep with zero wakeups while no clamd daemon is running.
+                        let _ = engine.daemon_wake.wait_timeout(d, Duration::from_secs(30));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                if reaped {
+                    (engine.sink)(CoreEvent::SecurityChanged(SecurityChanged {
+                        reason: SecurityChangeReason::Engine,
+                    }));
                 }
             }
         });
@@ -258,6 +281,10 @@ impl Engine {
     /// Synchronous owner teardown, independent of the weak idle worker's lifetime.
     pub(crate) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        {
+            let _guard = self.daemon.lock().unwrap_or_else(|e| e.into_inner());
+            self.daemon_wake.notify_all();
+        }
         let children: Vec<_> = self
             .children
             .lock()
@@ -479,6 +506,7 @@ impl Engine {
             let _ = fs::remove_file(config);
             loaded?;
             *holder = Some(daemon);
+            self.daemon_wake.notify_all();
             (self.sink)(CoreEvent::SecurityChanged(SecurityChanged {
                 reason: SecurityChangeReason::Engine,
             }));
@@ -658,20 +686,7 @@ impl Engine {
                 .is_none()
                 .then(|| d.child.id())
         });
-        let resident_bytes = pid
-            .and_then(|p| {
-                Command::new("/bin/ps")
-                    .args(["-o", "rss=", "-p", &p.to_string()])
-                    .output()
-                    .ok()
-            })
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map(|v| v * 1024);
+        let resident_bytes = pid.and_then(process_resident_bytes);
         Ok(AvEngineStatus {
             version: "1.5.4".into(),
             running: pid.is_some(),
@@ -875,6 +890,38 @@ fn cooldown_at(text: &str, now_secs: i64) -> Option<i64> {
     }
     None
 }
+fn process_resident_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let mut info: nix::libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let expected = std::mem::size_of::<nix::libc::proc_taskinfo>() as nix::libc::c_int;
+        let written = unsafe {
+            nix::libc::proc_pidinfo(
+                pid_i32,
+                nix::libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut nix::libc::proc_taskinfo).cast(),
+                expected,
+            )
+        };
+        if written == expected {
+            return Some(info.pti_resident_size);
+        }
+    }
+    Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .map(|kb| kb * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

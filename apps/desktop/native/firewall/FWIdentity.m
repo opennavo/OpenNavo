@@ -37,7 +37,7 @@ static NSDictionary *FWCodeInfo(SecStaticCodeRef code) {
     if (SecCodeCopySigningInformation(code,kSecCSSigningInformation,&raw)!=errSecSuccess) return nil;
     return CFBridgingRelease(raw);
 }
-NSString *FWOwnTeam(void) {
+NSString *FWOwnTeamResolved(BOOL *deterministic) {
     // The running image's identity is fixed until exec. Status polling and peer
     // checks share this value; the peer's audit token is still verified each time.
     static NSLock *lock;static dispatch_once_t once;
@@ -45,19 +45,33 @@ NSString *FWOwnTeam(void) {
     dispatch_once(&once,^{lock=[NSLock new];});
     [lock lock];
     @try {
-        if(loaded) return team;
+        if(loaded) {
+            if(deterministic) *deterministic=YES;
+            return team;
+        }
         SecCodeRef code=NULL;CFDictionaryRef raw=NULL;
-        if(SecCodeCopySelf(kSecCSDefaultFlags,&code)!=errSecSuccess) return nil;
+        if(SecCodeCopySelf(kSecCSDefaultFlags,&code)!=errSecSuccess) {
+            if(deterministic) *deterministic=NO;
+            return nil;
+        }
         OSStatus status=SecCodeCopySigningInformation(code,kSecCSSigningInformation,&raw);CFRelease(code);
-        if(status!=errSecSuccess || !raw) {if(raw) CFRelease(raw);return nil;}
+        if(status!=errSecSuccess || !raw) {
+            if(raw) CFRelease(raw);
+            if(deterministic) *deterministic=NO;
+            return nil;
+        }
         NSDictionary *info=CFBridgingRelease(raw);
         id value=info[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
         team=[value isKindOfClass:NSString.class]?[value copy]:nil;
         // A successfully read ad-hoc identity has no team. API failures above
         // remain retryable instead of permanently disabling the firewall.
         loaded=YES;
+        if(deterministic) *deterministic=YES;
         return team;
     } @finally {[lock unlock];}
+}
+NSString *FWOwnTeam(void) {
+    return FWOwnTeamResolved(NULL);
 }
 static BOOL FWRequirement(SecStaticCodeRef code,NSString *text) {
     SecRequirementRef requirement=NULL;

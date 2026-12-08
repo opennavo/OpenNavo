@@ -1311,7 +1311,7 @@ class Deployment:
                     },
                     'networks': {'proxy': {'aliases': ['public-mcp-proxy'],
                                            'ipv4_address': candidate_public_mcp_ip}},
-                    'deploy': {'resources': {'limits': {'memory': '256M'}}},
+                    'deploy': {'resources': {'limits': {'memory': '160M'}}},
                     'depends_on': {'api': {'condition': 'service_healthy'}},
                 }
             else:
@@ -1349,15 +1349,27 @@ class Deployment:
                              "const signal=AbortSignal.timeout(2500);Promise.all([fetch('http://127.0.0.1:9091/healthz',{signal}),fetch('http://127.0.0.1:3000/robots.txt',{signal})]).then(async ([health,robots])=>{await Promise.all([health.arrayBuffer(),robots.arrayBuffer()]);process.exit(health.status===200&&robots.status===200?0:1)}).catch(()=>process.exit(1))"],
                     'interval': '30s', 'timeout': '3s', 'retries': 3,
                     'start_period': '60s', 'start_interval': '2s'}
+            elif kind == 'api':
+                service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '768M'
+                api_env = service.setdefault('environment', {})
+                api_env['GOMEMLIMIT'] = '600MiB'
+                if api_env.get('DB_MAX_OPEN_CONNS') in (None, '30', '${DB_MAX_OPEN_CONNS:-30}'):
+                    api_env['DB_MAX_OPEN_CONNS'] = '${DB_MAX_OPEN_CONNS:-20}'
+            elif kind == 'mcp':
+                service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '320M'
+                service['healthcheck'] = {
+                    'test': ['CMD', 'wget', '-q', '-T', '2', '-O', '/dev/null', 'http://127.0.0.1:8790/healthz'],
+                    'interval': '30s', 'timeout': '3s', 'retries': 3,
+                    'start_period': '60s', 'start_interval': '2s'}
             elif kind == 'public-mcp':
                 service.setdefault('entrypoint', ['opennavo-public-mcp'])
                 proxy = service.setdefault('networks', {}).setdefault('proxy', {})
                 proxy['ipv4_address'] = candidate_public_mcp_ip
+                service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '160M'
                 # Compose --wait uses this liveness endpoint to reject a bad candidate before
                 # Caddy is switched. Keep it explicit for overlays from before public-MCP existed.
                 service['healthcheck'] = {
-                    'test': ['CMD', 'python', '-I', '-c',
-                             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2).close()"],
+                    'test': ['CMD', 'wget', '-q', '-T', '2', '-O', '/dev/null', 'http://127.0.0.1:8790/healthz'],
                     'interval': '30s', 'timeout': '3s', 'retries': 3,
                     'start_period': '60s', 'start_interval': '2s'}
             overlay['services'][new] = service
@@ -1422,9 +1434,14 @@ class Deployment:
             admin_service['volumes'] = rewritten_volumes
             routes = install_web_assets_route(routes, admin_static_alias)
         routes = re.sub(r'X-OpenNavo-Release "[^"]+"', f'X-OpenNavo-Release "{self.payload["sha"][:12]}"', routes)
-        overlay['services'].setdefault('worker', {})['image'] = self.payload['images']['server']
+        worker_service = overlay['services'].setdefault('worker', {})
+        worker_service['image'] = self.payload['images']['server']
+        worker_service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '896M'
         # The cache notifier must follow the new web service when the previous release retires.
-        worker_env = overlay['services']['worker'].get('environment', {})
+        worker_env = worker_service.setdefault('environment', {})
+        worker_env['GOMEMLIMIT'] = '750MiB'
+        if worker_env.get('DB_MAX_OPEN_CONNS') in (None, '30', '${DB_MAX_OPEN_CONNS:-30}'):
+            worker_env['DB_MAX_OPEN_CONNS'] = '${DB_MAX_OPEN_CONNS:-20}'
         if 'WEB_INTERNAL_URL' in worker_env:
             for old, replacement in {**self.aliases, self.state['services']['web']: self.services['web']}.items():
                 worker_env['WEB_INTERNAL_URL'] = worker_env['WEB_INTERNAL_URL'].replace(old, replacement)

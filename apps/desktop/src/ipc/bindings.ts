@@ -308,6 +308,7 @@ export const commands = {
 	systemOpenPrivacy: (pane: PrivacyPane) => typedError<null, AppError>(__TAURI_INVOKE("system_open_privacy", { pane })),
 	appQuit: () => typedError<null, AppError>(__TAURI_INVOKE("app_quit")),
 	appCancelQuit: () => __TAURI_INVOKE<void>("app_cancel_quit"),
+	trayOpenInMain: (route: string, targets: TaskTarget[] | null) => typedError<null, AppError>(__TAURI_INVOKE("tray_open_in_main", { route, targets })),
 	/**  Current privacy permissions (06 §12.3, §12.6): read-only, without prompts. */
 	permissionsGet: () => typedError<Permissions, AppError>(__TAURI_INVOKE("permissions_get")),
 	/**  Open System Settings without creating a guidance overlay. */

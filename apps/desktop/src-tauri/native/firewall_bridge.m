@@ -3,21 +3,83 @@
 #import <NetworkExtension/NetworkExtension.h>
 #import <SystemExtensions/SystemExtensions.h>
 #import <objc/message.h>
+#import <stdatomic.h>
+#import <errno.h>
+#import <unistd.h>
 #import <xpc/xpc.h>
 #import "firewall_cleanup.h"
 #import "../../native/firewall/FWIdentity.h"
 extern void xpc_dictionary_get_audit_token(xpc_object_t,audit_token_t *);
 
-static NSString *FWExtensionID(void) {return [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".firewall"];}
-static NSString *FWExtensionPath(void) {return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[NSString stringWithFormat:@"Contents/Library/SystemExtensions/%@.systemextension",FWExtensionID()]];}
+static NSString *FWExtensionID(void) {
+    static NSString *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".firewall"];
+    });
+    return cached;
+}
+static NSString *FWExtensionPath(void) {
+    static NSString *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[NSString stringWithFormat:@"Contents/Library/SystemExtensions/%@.systemextension",FWExtensionID()]];
+    });
+    return cached;
+}
+static NSDictionary *FWBundledExtensionInfo(void) {
+    static NSDictionary *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [NSBundle bundleWithPath:FWExtensionPath()].infoDictionary ?: @{};
+    });
+    return cached;
+}
+static BOOL FWPathExistsDeterministic(NSString *path, BOOL *deterministic) {
+    if (access(path.fileSystemRepresentation, F_OK) == 0) {
+        return YES;
+    }
+    int err = errno;
+    if (err != ENOENT && err != ENOTDIR && deterministic) {
+        *deterministic = NO;
+    }
+    return NO;
+}
 static NSString *FWAvailability(void) {
-    NSFileManager *files=NSFileManager.defaultManager;
-    NSString *bundle=NSBundle.mainBundle.bundlePath;
-    if (![bundle.pathExtension isEqual:@"app"] || !FWOwnTeam().length
-        || ![files fileExistsAtPath:[bundle stringByAppendingPathComponent:@"Contents/embedded.provisionprofile"]]
-        || ![files fileExistsAtPath:[FWExtensionPath() stringByAppendingPathComponent:@"Contents/embedded.provisionprofile"]]) return @"not_bundled";
-    if (@available(macOS 13.0,*)) {} else return @"unsupported_os";
-    return [bundle.stringByStandardizingPath hasPrefix:@"/Applications/"]?@"available":@"not_in_applications";
+    static NSLock *lock;
+    static dispatch_once_t once;
+    static NSString *cached;
+    dispatch_once(&once, ^{
+        lock = [NSLock new];
+    });
+    [lock lock];
+    @try {
+        if (cached) return cached;
+        NSString *bundle = NSBundle.mainBundle.bundlePath;
+        if (![bundle.pathExtension isEqual:@"app"]) {
+            cached = @"not_bundled";
+            return cached;
+        }
+        BOOL deterministic = YES;
+        NSString *team = FWOwnTeamResolved(&deterministic);
+        if (!team.length) {
+            if (deterministic) cached = @"not_bundled";
+            return @"not_bundled";
+        }
+        if (!FWPathExistsDeterministic([bundle stringByAppendingPathComponent:@"Contents/embedded.provisionprofile"], &deterministic)
+            || !FWPathExistsDeterministic([FWExtensionPath() stringByAppendingPathComponent:@"Contents/embedded.provisionprofile"], &deterministic)) {
+            if (deterministic) cached = @"not_bundled";
+            return @"not_bundled";
+        }
+        if (@available(macOS 13.0, *)) {
+            cached = [bundle.stringByStandardizingPath hasPrefix:@"/Applications/"] ? @"available" : @"not_in_applications";
+        } else {
+            cached = @"unsupported_os";
+        }
+        return cached;
+    } @finally {
+        [lock unlock];
+    }
 }
 static NSDictionary *FWFailure(NSString *code,NSString *detail) {return @{@"code":code,@"message":@"firewall_native",@"detail":detail?:NSNull.null};}
 static NSDictionary *FWResult(id value,NSDictionary *error) {return @{@"value":value?:NSNull.null,@"error":error?:NSNull.null};}
@@ -55,8 +117,12 @@ static FWPeerState FWClassifyPeer(BOOL authenticated,BOOL invalid,uint64_t elaps
 @property uint64_t lastMissing;
 @property NSUInteger missingCount;
 @end
-@implementation FWHost
--(instancetype)init {self=[super init];if(self) {_extensionState=@"not_installed";_filterState=@"off";}return self;}
+@implementation FWHost {
+    _Atomic uint64_t _atomicGeneration;
+}
+-(instancetype)init {self=[super init];if(self) {_extensionState=@"not_installed";_filterState=@"off";atomic_init(&_atomicGeneration, 0);}return self;}
+-(uint64_t)generation {return atomic_load_explicit(&_atomicGeneration, memory_order_acquire);}
+-(void)setGeneration:(uint64_t)value {atomic_store_explicit(&_atomicGeneration, value, memory_order_release);}
 -(NSString *)extensionIdentifier {return FWExtensionID();}
 -(NEFilterManager *)filterManager {return NEFilterManager.sharedManager;}
 -(void)loadFilter:(void (^)(NSError *))completion {
@@ -96,7 +162,7 @@ static FWPeerState FWClassifyPeer(BOOL authenticated,BOOL invalid,uint64_t elaps
     self.failure=FWFailure(@"E_FW_DISCONNECTED",FWServiceMissing);
     [self resetMissingWindow];
 }
--(NSDictionary *)bundledExtensionInfo {return [NSBundle bundleWithPath:FWExtensionPath()].infoDictionary;}
+-(NSDictionary *)bundledExtensionInfo {return FWBundledExtensionInfo();}
 -(BOOL)hasBundledVersion {
     NSDictionary *info=[self bundledExtensionInfo];
     return [self.installedVersion isEqual:info[@"CFBundleShortVersionString"]]
@@ -298,7 +364,7 @@ static void FWDiscardConnection(xpc_connection_t connection) {
 static xpc_connection_t FWConnection(void) {
     NSLock *lock=FWClientLock();[lock lock];
     if (!FWClient) {
-        NSString *service=[NSBundle bundleWithPath:FWExtensionPath()].infoDictionary[@"NetworkExtension"][@"NEMachServiceName"];
+        NSString *service=FWBundledExtensionInfo()[@"NetworkExtension"][@"NEMachServiceName"];
         if (!service.length) {[lock unlock];return nil;}
         xpc_connection_t connection=xpc_connection_create_mach_service(service.UTF8String,NULL,XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
         xpc_connection_set_event_handler(connection,^(xpc_object_t event){
@@ -315,12 +381,9 @@ static NSDictionary *FWExchange(NSDictionary *request) {
     NSData *data=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     if (!data || data.length>320*1024*1024) return FWResult(nil,FWFailure(@"E_FW_BLOCKLIST_TOO_LARGE",nil));
     if(NSThread.isMainThread) return FWResult(nil,FWFailure(@"E_FW_DISCONNECTED",nil));
-    __block uint64_t generation,disconnects;
-    __block xpc_connection_t connection;
-    dispatch_sync(dispatch_get_main_queue(),^{
-        generation=FWSharedHost().generation;disconnects=FWDisconnectGeneration();
-        connection=FWConnection();
-    });
+    uint64_t generation=FWSharedHost().generation;
+    uint64_t disconnects=FWDisconnectGeneration();
+    xpc_connection_t connection=FWConnection();
     if(!connection) return FWResult(nil,FWFailure(@"E_FW_DISCONNECTED",nil));
     uint64_t started=FWMonotonic();
     xpc_object_t message=xpc_dictionary_create(NULL,NULL,0);xpc_dictionary_set_data(message,"request",data.bytes,data.length);
@@ -405,7 +468,12 @@ char *on_fw_native_request(const char *json) {
             if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC))!=0) return NULL;
         } else output=FWExchange(input);
         NSData *result=[NSJSONSerialization dataWithJSONObject:output options:0 error:nil];
-        return result?strdup([[NSString alloc] initWithData:result encoding:NSUTF8StringEncoding].UTF8String):NULL;
+        if (!result) return NULL;
+        char *buf=malloc(result.length+1);
+        if (!buf) return NULL;
+        memcpy(buf,result.bytes,result.length);
+        buf[result.length]=0;
+        return buf;
     }
 }
 void on_fw_native_free(char *value) {free(value);}

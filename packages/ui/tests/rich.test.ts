@@ -236,7 +236,10 @@ describe('OnFeatureHero', () => {
 
   it('Overrides the glow with glowColor and otherwise uses tokens', () => {
     const tinted = mount(OnFeatureHero, { props: { title: 'Zed', glowColor: '#3C96F5' } });
-    expect(tinted.get('.on-hero-glow').attributes('style')).toContain('radial-gradient');
+    const glowStyle = tinted.get('.on-hero-glow').attributes('style') ?? '';
+    expect(glowStyle).toContain('radial-gradient');
+    expect(glowStyle).toContain('--on-hero-glow-opacity');
+    expect(glowStyle).not.toContain('filter:');
     const plain = mount(OnFeatureHero, { props: { title: 'Zed', glowColor: 'not-a-color' } });
     expect(plain.get('.on-hero-glow').attributes('style')).toBeUndefined();
   });

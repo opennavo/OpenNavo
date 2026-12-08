@@ -121,20 +121,23 @@ func run(ctx context.Context) error {
 	handlers["taps:sync"] = func(ctx context.Context, p jobs.Payload) (map[string]any, error) {
 		return tapCasks.Run(ctx, p.PackageID)
 	}
-	// Independent delivery polling keeps the 30-second source-save debounce independent of catalog sync intervals.
+	// Event-driven delivery wakes immediately on outbox publications while a 10-second
+	// fallback ticker covers delayed rows (such as 30-second source-save debounces) and missed pub/sub messages.
 	dispatchCtx, cancelDispatch := context.WithCancel(ctx)
 	defer cancelDispatch()
+	wake, stopWake := store.SubscribeOutboxWake(dispatchCtx, st.Redis, logger)
+	defer stopWake()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
-		for {
-			select {
-			case <-dispatchCtx.Done():
-				return
-			case <-ticker.C:
-				_, err := st.DispatchOutbox(dispatchCtx, func(ctx context.Context, kind string, raw json.RawMessage) error {
+		dispatch := func() {
+			for {
+				if dispatchCtx.Err() != nil {
+					return
+				}
+				dispatched, err := st.DispatchOutbox(dispatchCtx, func(ctx context.Context, kind string, raw json.RawMessage) error {
 					payload, meta, err := jobs.DecodeOutbox(raw)
 					if err != nil {
 						return err
@@ -142,9 +145,26 @@ func run(ctx context.Context) error {
 					_, err = queue.Enqueue(ctx, kind, payload, meta)
 					return jobs.OutboxDeliveryError(kind, err)
 				})
-				if err != nil && dispatchCtx.Err() == nil {
-					logger.Error("outbox delivery failed")
+				if err != nil {
+					if dispatchCtx.Err() == nil {
+						logger.Error("outbox delivery failed")
+					}
+					return
 				}
+				if dispatched == 0 {
+					return
+				}
+			}
+		}
+		dispatch()
+		for {
+			select {
+			case <-dispatchCtx.Done():
+				return
+			case <-wake:
+				dispatch()
+			case <-ticker.C:
+				dispatch()
 			}
 		}
 	}()

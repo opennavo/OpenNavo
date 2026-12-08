@@ -495,7 +495,7 @@ func (s *Service) createArticle(ctx context.Context, in Input) (any, error) {
 	// Legacy body keys use the same owner/payload checks as write headers.
 	// A separate owner namespace avoids colliding with an enclosing Agent call.
 	keyHash := sha256.Sum256([]byte(*key))
-	result, err := agentgate.Control(ctx, s.Store.DB, writeOwner(ctx)+":article-create", "CreateArticle", hex.EncodeToString(keyHash[:]),
+	result, err := agentgate.Control(ctx, s.Store, writeOwner(ctx)+":article-create", "CreateArticle", hex.EncodeToString(keyHash[:]),
 		map[string]any{"slug": slug, "draft": draft}, domain.CurrentOperation(ctx).DryRun, func(tx *gorm.DB) (any, error) {
 			local := *s
 			local.Store = &store.Store{DB: tx, Redis: s.Store.Redis}

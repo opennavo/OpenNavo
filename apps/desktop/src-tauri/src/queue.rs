@@ -410,15 +410,12 @@ impl TaskQueue {
             )?;
         }
         if trigger == TaskTrigger::Retry
-            && let Some(parent) = self
+            && let Some(parent_id) = self
                 .database
-                .tasks()?
-                .into_iter()
-                .rev()
-                .find(|t| t.target == task.target && t.op == op && t.state == TaskState::Failed)
+                .latest_failed_task_id(op, task.target.as_ref())?
         {
             self.database
-                .set_meta(&format!("{TASK_RETRY_PARENT_PREFIX}{id}"), &parent.id)?;
+                .set_meta(&format!("{TASK_RETRY_PARENT_PREFIX}{id}"), &parent_id)?;
         }
         if let Some((entry, app)) = &planned {
             self.uninstall_engine

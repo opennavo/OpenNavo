@@ -3,21 +3,47 @@ use super::ALERT_LABEL;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+const ALERT_IDLE_RECLAIM_SECS: u64 = 15;
+
 #[derive(Default)]
 pub struct WindowState {
     wanted: AtomicBool,
     ready: AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
 }
 pub fn sync(app: &tauri::AppHandle, visible: bool) {
-    app.state::<WindowState>()
-        .wanted
-        .store(visible, Ordering::Release);
+    let state = app.state::<WindowState>();
+    state.wanted.store(visible, Ordering::Release);
+    let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Err(error) = update(&handle) {
             log::warn!("Firewall alert window unavailable: {error}");
         }
     });
+    if !visible {
+        let reclaim = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(ALERT_IDLE_RECLAIM_SECS)).await;
+            let state = reclaim.state::<WindowState>();
+            if state.wanted.load(Ordering::Acquire)
+                || state.generation.load(Ordering::Acquire) != generation
+            {
+                return;
+            }
+            let ui = reclaim.clone();
+            let _ = reclaim.run_on_main_thread(move || {
+                let state = ui.state::<WindowState>();
+                if !state.wanted.load(Ordering::Acquire)
+                    && state.generation.load(Ordering::Acquire) == generation
+                    && let Some(window) = ui.get_webview_window(ALERT_LABEL)
+                {
+                    state.ready.store(false, Ordering::Release);
+                    let _ = window.destroy();
+                }
+            });
+        });
+    }
 }
 fn update(app: &tauri::AppHandle) -> tauri::Result<()> {
     let state = app.state::<WindowState>();

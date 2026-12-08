@@ -42,25 +42,20 @@ async function reverse(task: Task, action: 'undo' | 'purge') {
     settled.value = new Set([...settled.value, task.id]);
 }
 
-const DAY = 24 * 60 * 60 * 1000;
-
-function dayLabel(at: number): string {
-  const date = formatDate(at, { locale: appLocale.value });
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  if (at >= start.getTime()) return t('updates.history.today', { date });
-  if (at >= start.getTime() - DAY) return t('updates.history.yesterday', { date });
-  return date;
+interface HistoryRowView {
+  task: Task;
+  timeText: string;
+  icon: ReturnType<typeof taskIcon>;
+  titleText: string;
+  metaText: string;
+  deferred: boolean;
+  failedOrDeferred: boolean;
+  failureText: string | null;
+  scan: { text: string; danger: boolean } | null;
+  isReversible: boolean;
+  hasRecheck: boolean;
+  canRollback: boolean;
 }
-
-const groups = computed(() => {
-  const map = new Map<string, Task[]>();
-  for (const task of props.tasks) {
-    const label = dayLabel(task.finishedAt ?? task.createdAt);
-    map.set(label, [...(map.get(label) ?? []), task]);
-  }
-  return [...map.entries()].map(([label, items]) => ({ label, items }));
-});
 
 /** Clean Up runs and uninstalled apps fall back to the op or the name recorded with the task. */
 function title(task: Task): string {
@@ -78,11 +73,11 @@ function meta(task: Task): string {
   return parts.join(' · ');
 }
 
-function failure(task: Task): string | null {
-  if ((task.state !== 'failed' && !isDeferredUpdate(task)) || !task.error) return null;
+function failure(task: Task, deferred = isDeferredUpdate(task), taskTitle?: string): string | null {
+  if ((task.state !== 'failed' && !deferred) || !task.error) return null;
   // The shared running-app texts speak of an update being put off.
   if (task.op === 'rollback' && ['E_APP_RUNNING', 'E_APP_QUIT_FAILED'].includes(task.error.code))
-    return t('updates.rollback.notQuit', { name: title(task) });
+    return t('updates.rollback.notQuit', { name: taskTitle ?? title(task) });
   const key = updateErrorKey(task.error);
   return te(key) ? t(key) : task.error.message;
 }
@@ -120,6 +115,71 @@ function scanLine(task: Task): { text: string; danger: boolean } | null {
     danger: false
   };
 }
+
+const groups = computed(() => {
+  const loc = appLocale.value;
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const day = now.getDate();
+  const todayStart = new Date(y, m, day).getTime();
+  const yesterdayStart = new Date(y, m, day - 1).getTime();
+  const tomorrowStart = new Date(y, m, day + 1).getTime();
+  let todayLabel: string | null = null;
+  let yesterdayLabel: string | null = null;
+  let cachedDayStart = 0;
+  let cachedDayEnd = 0;
+  let cachedDayLabel = '';
+
+  const labelFor = (at: number): string => {
+    if (at >= todayStart && at < tomorrowStart) {
+      todayLabel ??= t('updates.history.today', { date: formatDate(at, { locale: loc }) });
+      return todayLabel;
+    }
+    if (at >= yesterdayStart && at < todayStart) {
+      yesterdayLabel ??= t('updates.history.yesterday', { date: formatDate(at, { locale: loc }) });
+      return yesterdayLabel;
+    }
+    if (at >= cachedDayStart && at < cachedDayEnd) return cachedDayLabel;
+    const d = new Date(at);
+    const cy = d.getFullYear();
+    const cm = d.getMonth();
+    const cd = d.getDate();
+    cachedDayStart = new Date(cy, cm, cd).getTime();
+    cachedDayEnd = new Date(cy, cm, cd + 1).getTime();
+    const rawDate = formatDate(at, { locale: loc });
+    cachedDayLabel = at >= todayStart ? t('updates.history.today', { date: rawDate }) : rawDate;
+    return cachedDayLabel;
+  };
+
+  const map = new Map<string, HistoryRowView[]>();
+  const rollbackSet = updates.rollbackable;
+  for (const task of props.tasks) {
+    const at = task.finishedAt ?? task.createdAt;
+    const label = labelFor(at);
+    const titleText = title(task);
+    const deferred = isDeferredUpdate(task);
+    const failedOrDeferred = task.state === 'failed' || deferred;
+    const row: HistoryRowView = {
+      task,
+      timeText: formatTime(at),
+      icon: taskIcon(task),
+      titleText,
+      metaText: meta(task),
+      deferred,
+      failedOrDeferred,
+      failureText: failure(task, deferred, titleText),
+      scan: scanLine(task),
+      isReversible: reversible(task),
+      hasRecheck: failedOrDeferred ? Boolean(recheckRoute(task)) : false,
+      canRollback: !failedOrDeferred && rollbackSet.has(task.id)
+    };
+    const bucket = map.get(label);
+    if (bucket) bucket.push(row);
+    else map.set(label, [row]);
+  }
+  return [...map.entries()].map(([label, items]) => ({ label, items }));
+});
 
 // An update from a source other than Homebrew or the App Store kept the version it replaced (plan §7, P2). Rust says
 // which entries can still go back to it: the newest update of an app that has not changed since. Rust needs the local
@@ -193,17 +253,15 @@ async function retry(task: Task) {
       <h3 class="m-0 mb-8px text-13px font-500 text-ink-tertiary">{{ group.label }}</h3>
       <ul class="m-0 flex list-none flex-col gap-8px p-0">
         <li
-          v-for="task in group.items"
-          :key="task.id"
+          v-for="row in group.items"
+          :key="row.task.id"
           class="flex items-center gap-14px rounded-big border border-solid bg-surface-card px-16px py-12px"
-          :class="task.state === 'failed' ? 'border-status-danger' : 'border-line-subtle'"
+          :class="row.task.state === 'failed' ? 'border-status-danger' : 'border-line-subtle'"
         >
-          <span class="w-44px shrink-0 font-mono text-12.5px text-ink-tertiary">{{
-            formatTime(task.finishedAt ?? task.createdAt)
-          }}</span>
-          <OnAppIcon v-if="taskIcon(task)" v-bind="taskIcon(task)!" :size="28" />
+          <span class="w-44px shrink-0 font-mono text-12.5px text-ink-tertiary">{{ row.timeText }}</span>
+          <OnAppIcon v-if="row.icon" v-bind="row.icon" :size="28" />
           <span
-            v-else-if="task.op === 'clean'"
+            v-else-if="row.task.op === 'clean'"
             class="grid h-28px w-28px shrink-0 place-items-center rounded-[7px] bg-surface-raised text-ink-secondary"
             aria-hidden="true"
           >
@@ -211,48 +269,43 @@ async function retry(task: Task) {
           </span>
           <span class="min-w-0 flex-1">
             <span class="block truncate text-13.5px text-ink-primary">
-              <b class="font-600">{{ title(task) }}</b>
-              <span class="ml-6px text-12.5px text-ink-tertiary">{{ meta(task) }}</span>
+              <b class="font-600">{{ row.titleText }}</b>
+              <span class="ml-6px text-12.5px text-ink-tertiary">{{ row.metaText }}</span>
             </span>
             <span
-              v-if="failure(task)"
+              v-if="row.failureText"
               class="mt-2px block text-12.5px"
-              :class="isDeferredUpdate(task) ? 'text-ink-secondary' : 'text-status-danger'"
-              >{{ failure(task) }}</span
+              :class="row.deferred ? 'text-ink-secondary' : 'text-status-danger'"
+              >{{ row.failureText }}</span
             >
             <span
-              v-if="scanLine(task)"
+              v-if="row.scan"
               class="mt-2px block truncate text-12px"
-              :class="scanLine(task)!.danger ? 'text-status-danger' : 'text-ink-tertiary'"
-              >{{ scanLine(task)!.text }}</span
+              :class="row.scan.danger ? 'text-status-danger' : 'text-ink-tertiary'"
+              >{{ row.scan.text }}</span
             >
           </span>
-          <template v-if="task.state === 'failed' || isDeferredUpdate(task)">
-            <OnChip v-if="isDeferredUpdate(task)">{{ t('runningApps.deferred') }}</OnChip>
-            <OnButton variant="ghost" size="sm" @click="viewLog(task)">{{ t('updates.history.viewLog') }}</OnButton>
-            <OnButton variant="secondary" size="sm" @click="retry(task)">{{
-              t(recheckRoute(task) ? 'updates.history.recheck' : 'updates.history.retry')
+          <template v-if="row.failedOrDeferred">
+            <OnChip v-if="row.deferred">{{ t('runningApps.deferred') }}</OnChip>
+            <OnButton variant="ghost" size="sm" @click="viewLog(row.task)">{{ t('updates.history.viewLog') }}</OnButton>
+            <OnButton variant="secondary" size="sm" @click="retry(row.task)">{{
+              t(row.hasRecheck ? 'updates.history.recheck' : 'updates.history.retry')
             }}</OnButton>
           </template>
           <!-- A partly finished uninstall can be undone as well. -->
-          <template v-if="reversible(task)">
-            <OnButton variant="ghost" size="sm" @click="reverse(task, 'purge')">{{
+          <template v-if="row.isReversible">
+            <OnButton variant="ghost" size="sm" @click="reverse(row.task, 'purge')">{{
               t('updates.history.purge')
             }}</OnButton>
-            <OnButton variant="secondary" size="sm" icon="undo-2" @click="reverse(task, 'undo')">{{
+            <OnButton variant="secondary" size="sm" icon="undo-2" @click="reverse(row.task, 'undo')">{{
               t('updates.history.undo')
             }}</OnButton>
           </template>
-          <template v-else-if="task.state !== 'failed' && !isDeferredUpdate(task)">
-            <OnButton
-              v-if="updates.rollbackable.has(task.id)"
-              variant="ghost"
-              size="sm"
-              icon="undo-2"
-              @click="rollbackTask = task"
-              >{{ t('updates.history.rollback') }}</OnButton
-            >
-            <OnChip v-if="task.state === 'succeeded'" tone="success" icon="check">{{
+          <template v-else-if="!row.failedOrDeferred">
+            <OnButton v-if="row.canRollback" variant="ghost" size="sm" icon="undo-2" @click="rollbackTask = row.task">{{
+              t('updates.history.rollback')
+            }}</OnButton>
+            <OnChip v-if="row.task.state === 'succeeded'" tone="success" icon="check">{{
               t('updates.history.succeeded')
             }}</OnChip>
             <OnChip v-else>{{ t('updates.history.canceled') }}</OnChip>

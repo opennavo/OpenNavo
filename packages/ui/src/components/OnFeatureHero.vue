@@ -88,10 +88,12 @@ const floats = computed<FloatIcon[]>(() =>
   })
 );
 
-// A custom accent glow is softened in light mode; filter composes with the breathing opacity animation.
+// A custom accent glow is softened in light mode; composited opacity variable composes with the breathing animation.
 const glowStyle = computed(() => {
   const gradient = heroGlowGradient(props.glowColor);
-  return gradient ? { background: gradient, filter: 'opacity(var(--on-effect-accent-glow-opacity))' } : undefined;
+  return gradient
+    ? { background: gradient, '--on-hero-glow-opacity': 'var(--on-effect-accent-glow-opacity, 1)' }
+    : undefined;
 });
 
 const heading = computed(() => `h${props.headingLevel}`);
@@ -193,7 +195,10 @@ const heading = computed(() => `h${props.headingLevel}`);
 }
 
 .on-hero-glow {
+  --on-hero-glow-opacity: 1;
   background: var(--on-effect-hero-glow);
+  opacity: var(--on-hero-glow-opacity);
+  will-change: transform, opacity;
   animation: on-hero-breathe 8s ease-in-out infinite;
 }
 
@@ -255,10 +260,10 @@ const heading = computed(() => `h${props.headingLevel}`);
 @keyframes on-hero-breathe {
   0%,
   100% {
-    opacity: 1;
+    opacity: var(--on-hero-glow-opacity);
   }
   50% {
-    opacity: 0.9;
+    opacity: calc(var(--on-hero-glow-opacity) * 0.9);
   }
 }
 </style>

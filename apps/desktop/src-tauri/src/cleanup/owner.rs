@@ -347,12 +347,31 @@ impl super::rules::ArgumentMatch {
 
 #[cfg(target_os = "macos")]
 fn read_arguments(pid: i32) -> Result<Vec<String>, std::io::Error> {
+    const ARG_MAX: usize = 1024 * 1024;
     let mut mib = [nix::libc::CTL_KERN, nix::libc::KERN_PROCARGS2, pid];
-    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut size: usize = 0;
+    let probe = unsafe {
+        nix::libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if probe != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if size > ARG_MAX {
+        return Err(std::io::Error::other("process_arguments_limit"));
+    }
+    let initial = size.saturating_add(64).clamp(64, ARG_MAX);
+    let mut buffer = vec![0u8; initial];
     let mut length = buffer.len();
     // Darwin KERN_PROCARGS2 returns argc, executable, NUL padding, then argv and environment.
     // Parse only argc tokens; neither environment nor unrelated arguments leave this function.
-    let result = unsafe {
+    let mut result = unsafe {
         nix::libc::sysctl(
             mib.as_mut_ptr(),
             mib.len() as u32,
@@ -362,6 +381,23 @@ fn read_arguments(pid: i32) -> Result<Vec<String>, std::io::Error> {
             0,
         )
     };
+    if result != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::ENOMEM)
+        && buffer.len() < ARG_MAX
+    {
+        buffer.resize(ARG_MAX, 0);
+        length = buffer.len();
+        result = unsafe {
+            nix::libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+    }
     if result != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -655,7 +691,10 @@ impl Activity {
     }
     /// Whether any process holds another member of this path's SQLite family open (the database or a companion).
     pub fn open_sqlite_family(&self, path: &Path) -> bool {
-        !self.open_sqlite_family_paths(path).is_empty()
+        let Some(base) = super::rules::sqlite_family(path) else {
+            return false;
+        };
+        self.sqlite_family_candidates(base).next().is_some()
     }
     /// Every open path that belongs to this path's SQLite family, including companions outside `path` when the
     /// item is a single file.
@@ -663,13 +702,23 @@ impl Activity {
         let Some(base) = super::rules::sqlite_family(path) else {
             return vec![];
         };
-        self.open_paths
+        self.sqlite_family_candidates(base).cloned().collect()
+    }
+    fn sqlite_family_candidates(&self, base: PathBuf) -> impl Iterator<Item = &PathBuf> {
+        let mut max_os = base.as_os_str().to_os_string();
+        max_os.push("-wal");
+        let max_member = PathBuf::from(max_os);
+        let start = self
+            .open_paths
+            .partition_point(|(open, _)| open.as_path() < base.as_path());
+        self.open_paths[start..]
             .iter()
-            .filter(|(open, _)| {
-                super::rules::sqlite_family(open).as_deref() == Some(base.as_path())
+            .take_while(move |(open, _)| open.as_path() <= max_member.as_path())
+            .filter(move |(open, _)| {
+                let expected = super::rules::sqlite_family_base(&base);
+                expected.is_some() && super::rules::sqlite_family_base(open) == expected
             })
-            .map(|(open, _)| open.clone())
-            .collect()
+            .map(|(open, _)| open)
     }
     /// Open files at or below `path`. Paths sort component by component, so they follow `path` in one run.
     pub fn open_under<'a>(
@@ -854,11 +903,27 @@ fn read_output(program: &str, args: &[&str]) -> Result<(i32, Vec<u8>), AppError>
             .map(|_| bytes)
     });
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut poll_index = 0usize;
+    const POLL_BACKOFF: [Duration; 4] = [
+        Duration::from_micros(250),
+        Duration::from_millis(1),
+        Duration::from_millis(3),
+        Duration::from_millis(10),
+    ];
     let result = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status.code().unwrap_or(-1)),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Ok(None) => break Err(AppError::new("E_TIMEOUT", "cleanup_process_probe")),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(AppError::new("E_TIMEOUT", "cleanup_process_probe"));
+                }
+                let sleep_for = POLL_BACKOFF[poll_index].min(remaining);
+                if poll_index + 1 < POLL_BACKOFF.len() {
+                    poll_index += 1;
+                }
+                std::thread::sleep(sleep_for);
+            }
             Err(error) => break Err(error.into()),
         }
     };

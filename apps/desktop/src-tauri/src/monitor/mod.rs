@@ -68,9 +68,27 @@ pub fn window_instance(window: &impl tauri::Manager<tauri::Wry>) -> Result<u64, 
         .ok_or_else(|| AppError::new("E_MONITOR_UNAVAILABLE", "monitor_window_closed"))
 }
 
+/// True when the window is both mapped and has at least one visible pixel on screen (not completely
+/// occluded behind a fullscreen app or parked on an inactive macOS Space).
+pub(crate) fn window_on_screen(window: &tauri::WebviewWindow) -> bool {
+    if !window.is_visible().unwrap_or(false) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(pointer) = window.ns_window()
+        && !pointer.is_null()
+    {
+        let native = unsafe { &*pointer.cast::<objc2_app_kit::NSWindow>() };
+        return native
+            .occlusionState()
+            .contains(objc2_app_kit::NSWindowOcclusionState::Visible);
+    }
+    true
+}
+
 /// Called only after native creation, before the window can request monitor data.
-pub fn register_window(
-    window: &tauri::WebviewWindow,
+pub fn register_window<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
     sampler: &std::sync::Arc<sampler::Sampler>,
 ) -> Result<u64, AppError> {
     use tauri::Manager;
@@ -109,7 +127,7 @@ pub fn install(app: &tauri::AppHandle) -> Result<(), AppError> {
     );
     if let Some(window) = app.get_webview_window("main") {
         register_window(&window, &sampler)?;
-        sampler.set_window_visible("main", window.is_visible().unwrap_or(false));
+        sampler.set_window_visible("main", window_on_screen(&window));
     }
     observers::install(app, sampler.clone());
     let ui = app.clone();

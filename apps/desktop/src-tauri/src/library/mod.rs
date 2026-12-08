@@ -71,6 +71,24 @@ pub fn scan(
 ) -> Result<Scan, AppError> {
     let mut items = Vec::new();
     let mut paths = std::collections::HashMap::new();
+    let mut reverse_deps: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::with_capacity(info.formulae.len());
+    for other in &info.formulae {
+        if other.installed.is_empty() {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for installation in &other.installed {
+            for dependency in &installation.runtime_dependencies {
+                if seen.insert(dependency.full_name.as_str()) {
+                    reverse_deps
+                        .entry(dependency.full_name.as_str())
+                        .or_default()
+                        .push(other.name.clone());
+                }
+            }
+        }
+    }
     for formula in &info.formulae {
         crate::brew::args::validate_token(&formula.name)?;
         let Some(installed) = formula
@@ -89,21 +107,24 @@ pub fn scan(
         } else {
             InstalledStatus::UpToDate
         };
-        let required_by = info
-            .formulae
-            .iter()
-            .filter(|other| {
-                other.name != formula.name
-                    && !other.installed.is_empty()
-                    && other.installed.iter().any(|installation| {
-                        installation.runtime_dependencies.iter().any(|dependency| {
-                            dependency.full_name == formula.name
-                                || formula.full_name.as_ref() == Some(&dependency.full_name)
-                        })
-                    })
-            })
-            .map(|f| f.name.clone())
-            .collect();
+        let mut required_by = Vec::new();
+        if let Some(dependents) = reverse_deps.get(formula.name.as_str()) {
+            for dep in dependents {
+                if dep != &formula.name {
+                    required_by.push(dep.clone());
+                }
+            }
+        }
+        if let Some(full) = formula.full_name.as_deref()
+            && full != formula.name
+            && let Some(dependents) = reverse_deps.get(full)
+        {
+            for dep in dependents {
+                if dep != &formula.name && !required_by.contains(dep) {
+                    required_by.push(dep.clone());
+                }
+            }
+        }
         let installed_paths: Vec<_> = formula
             .installed
             .iter()
@@ -195,12 +216,12 @@ pub fn scan(
             pinned: cask.pinned,
         });
     }
-    items.sort_by(|a, b| {
-        a.kind
-            .as_str()
-            .cmp(b.kind.as_str())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.token.cmp(&b.token))
+    items.sort_by_cached_key(|a| {
+        (
+            a.kind.as_str().to_owned(),
+            a.name.to_lowercase(),
+            a.token.clone(),
+        )
     });
     Ok(Scan {
         items,

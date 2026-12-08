@@ -339,6 +339,22 @@ describe('OnToastRegion', () => {
     queue.clear();
     expect(queue.items.value).toEqual([]);
   });
+
+  it('Bounds createToastQueue capacity and evicts oldest notifications without evicting on same-ID updates', () => {
+    const evicted: string[] = [];
+    const queue = createToastQueue({ max: 3, onEvict: id => evicted.push(id) });
+    queue.push({ id: 't1', title: 'One' });
+    queue.push({ id: 't2', title: 'Two' });
+    queue.push({ id: 't3', title: 'Three' });
+    // Updating an existing ID at capacity must not evict anything.
+    queue.push({ id: 't2', title: 'Two updated' });
+    expect(evicted).toEqual([]);
+    expect(queue.items.value.map(item => item.id)).toEqual(['t1', 't3', 't2']);
+
+    queue.push({ id: 't4', title: 'Four' });
+    expect(evicted).toEqual(['t1']);
+    expect(queue.items.value.map(item => item.id)).toEqual(['t3', 't2', 't4']);
+  });
 });
 
 describe('OnMenu', () => {
@@ -470,6 +486,38 @@ describe('OnMenu', () => {
     expect(menu()).toBeNull();
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: previousHeight });
   });
+
+  it('Defers lazy getItems factory until opened, reads trigger rect once per scroll, and skips redundant focus on hover', async () => {
+    const factory = vi.fn(() => items);
+    const wrapper = track(
+      mount(OnMenu, { props: { items: [], getItems: factory, label: 'Lazy' }, attachTo: document.body })
+    );
+    expect(factory).not.toHaveBeenCalled();
+
+    const trigger = wrapper.get('button');
+    await trigger.trigger('click');
+    await settle();
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(menu()?.querySelectorAll('[role^="menuitem"]')).toHaveLength(4);
+
+    const firstItem = menu()?.querySelector<HTMLElement>('[role="menuitem"]') as HTMLElement;
+    const focusSpy = vi.spyOn(firstItem, 'focus');
+    firstItem.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+    expect(document.activeElement).toBe(firstItem);
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    // Stationary/repeated mousemove on the already-active item must not call focus() again.
+    firstItem.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    focusSpy.mockRestore();
+
+    const rectSpy = vi
+      .spyOn(trigger.element as HTMLElement, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(20, 40, 80, 32));
+    window.dispatchEvent(new Event('scroll'));
+    await nextTick();
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+    rectSpy.mockRestore();
+  });
 });
 
 describe('OnCommandPalette', () => {
@@ -570,6 +618,29 @@ describe('OnCommandPalette', () => {
     expect(document.body.querySelector('[role="listbox"] [role="status"]')?.textContent?.trim()).toBe('没有匹配的结果');
     await wrapper.setProps({ loading: true });
     expect(document.body.querySelector('[role="listbox"] [role="status"]')?.textContent?.trim()).toBe('正在搜索…');
+  });
+
+  it('Ignores stationary mousemove events so keyboard navigation is not stolen by synthetic scroll hover', async () => {
+    track(mount(OnCommandPalette, { props: { open: true, query: 'dock', groups }, attachTo: document.body }));
+    await settle();
+    const options = document.body.querySelectorAll<HTMLElement>('[role="option"]');
+    options[1]?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 120, clientY: 80 }));
+    await nextTick();
+    expect(selected()).toContain('docker');
+
+    // Keyboard moves selection to item 2 while pointer remains stationary at (120, 80).
+    key(input(), { key: 'ArrowDown' });
+    await nextTick();
+    expect(selected()).toContain('更新 Docker Desktop');
+
+    options[0]?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 120, clientY: 80 }));
+    await nextTick();
+    expect(selected()).toContain('更新 Docker Desktop');
+
+    // Actual pointer movement updates selection.
+    options[0]?.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 120, clientY: 42 }));
+    await nextTick();
+    expect(selected()).toContain('Docker Desktop');
   });
 });
 

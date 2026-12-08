@@ -19,6 +19,7 @@ describe('Menu-bar popover', () => {
   it('List updates and enqueue individual/all updates', async () => {
     const context = await setup('/tray', { tickMs: 1000 });
     await startTrayState();
+    const trayOpenSpy = vi.spyOn(commands, 'trayOpenInMain');
     const mainPrompt = mount(RunningAppsConfirm, {
       global: { plugins: [context.pinia, context.router, i18n] }
     });
@@ -27,6 +28,16 @@ describe('Menu-bar popover', () => {
     // The simulated machine has 6 updates, including 2 command-line tools; the Cask-only catalog (ADR-018) shows only 4 apps.
     expect(wrapper.text()).toContain('4 个可用更新');
     expect(wrapper.findAll('li').length).toBeGreaterThanOrEqual(4);
+
+    const openBtn = wrapper.findAll('footer button')[0];
+    await openBtn?.trigger('click');
+    await flushPromises();
+    expect(trayOpenSpy).toHaveBeenCalledWith('/discover', null);
+
+    const settingsBtn = wrapper.findAll('footer button')[1];
+    await settingsBtn?.trigger('click');
+    await flushPromises();
+    expect(trayOpenSpy).toHaveBeenCalledWith('/settings', null);
 
     const update = wrapper.findAll('button').find(button => button.text() === '更新');
     await update?.trigger('click');
@@ -39,8 +50,101 @@ describe('Menu-bar popover', () => {
       ?.trigger('click');
     await flushPromises();
     expect((await unwrap(commands.taskListActive())).length).toBe(4);
+
+    // Tray bare window renders inline role="alert" feedback when opening main fails (including empty error text).
+    trayOpenSpy.mockResolvedValueOnce({
+      status: 'error',
+      error: { code: 'E_UNKNOWN', message: 'main_window_show', detail: null }
+    });
+    await openBtn?.trigger('click');
+    await flushPromises();
+    const alert = wrapper.find('[data-testid="tray-open-error"]');
+    expect(alert.exists()).toBe(true);
+    expect(alert.attributes('role')).toBe('alert');
+    expect(alert.text()).toContain('操作没有完成');
+
+    trayOpenSpy.mockRejectedValueOnce(new Error(''));
+    await settingsBtn?.trigger('click');
+    await flushPromises();
+    const emptyAlert = wrapper.find('[data-testid="tray-open-error"]');
+    expect(emptyAlert.exists()).toBe(true);
+    expect(emptyAlert.text()).toBe('操作没有完成');
+
+    trayOpenSpy.mockRestore();
     mainPrompt.unmount();
     wrapper.unmount();
+
+    // Once RunningAppsConfirm is unmounted, startTrayState() alone must NOT listen to updates:requested,
+    // and auxiliary bare windows (`data-opennavo-window`) must no-op listenRequested() defensively.
+    const beforeCount = (await unwrap(commands.taskListActive())).length;
+    await events.updatesRequested.emit([{ kind: 'cask', token: 'zed' }]);
+    await flushPromises();
+    expect((await unwrap(commands.taskListActive())).length).toBe(beforeCount);
+
+    const { useUpdatesStore } = await import('@/stores/updates');
+    const updates = useUpdatesStore();
+    document.documentElement.dataset.opennavoWindow = 'tray';
+    try {
+      const stopBare = await updates.listenRequested();
+      await events.updatesRequested.emit([{ kind: 'cask', token: 'zed' }]);
+      await flushPromises();
+      expect((await unwrap(commands.taskListActive())).length).toBe(beforeCount);
+      stopBare();
+    } finally {
+      delete document.documentElement.dataset.opennavoWindow;
+    }
+
+    // If events.updatesRequested.listen rejects, listenRequested() rolls back state so a retry succeeds.
+    const listenSpy = vi.spyOn(events.updatesRequested, 'listen').mockRejectedValueOnce(new Error('listen_failed'));
+    await expect(updates.listenRequested()).rejects.toThrow('listen_failed');
+    listenSpy.mockRestore();
+    const stopRecovered = await updates.listenRequested();
+    stopRecovered();
+  });
+
+  it('Queues non-Homebrew app updates on cold start before RunningAppsConfirm mounts or updates finish loading', async () => {
+    history.replaceState(null, '', '/?mock=update-sources');
+    try {
+      await setup('/updates', { tickMs: 1000 });
+      const { useUpdatesStore } = await import('@/stores/updates');
+      const updates = useUpdatesStore();
+
+      // Delay updatesList so updates.loaded is still false when updates:requested arrives during cold start.
+      const origUpdatesList = commands.updatesList.bind(commands);
+      const sampleRows = await origUpdatesList();
+      expect(sampleRows.status).toBe('ok');
+      const baseNative =
+        sampleRows.status === 'ok'
+          ? sampleRows.data.find(row => row.source !== 'homebrew' && row.source !== 'mas' && row.appId)
+          : undefined;
+      expect(baseNative).toBeDefined();
+      const nativeApp = { ...baseNative!, major: false, running: false };
+
+      let releaseUpdatesList!: () => void;
+      const gate = new Promise<void>(resolve => {
+        releaseUpdatesList = resolve;
+      });
+      const listSpy = vi.spyOn(commands, 'updatesList').mockImplementation(async () => {
+        await gate;
+        return { status: 'ok', data: [nativeApp] };
+      });
+
+      await startLocalState();
+      expect(updates.loaded).toBe(false);
+
+      // Emit a native Sparkle app target (`kind: 'app'`) before RunningAppsConfirm mounts or updates finish loading.
+      await events.updatesRequested.emit([{ kind: 'app', token: nativeApp.appId! }]);
+      releaseUpdatesList();
+      await vi.waitFor(async () => {
+        const active = await unwrap(commands.taskListActive());
+        expect(active).toHaveLength(1);
+        expect(active[0]?.target).toEqual({ kind: 'app', token: nativeApp.appId! });
+        expect(active[0]?.options.source).toBe(nativeApp.source);
+      });
+      listSpy.mockRestore();
+    } finally {
+      history.replaceState(null, '', '/');
+    }
   });
 });
 

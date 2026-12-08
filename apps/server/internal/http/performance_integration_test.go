@@ -149,7 +149,7 @@ func TestPublicAPILatencyBaseline(t *testing.T) {
 		target     float64
 	}{
 		{"home", "/home", true, 150},
-		{"list", "/packages?kind=cask&size=24", false, 150},
+		{"list", "/packages?kind=cask&size=24", true, 150},
 		{"detail", "/packages/cask/visual-studio-code", true, 150},
 		{"search", "/search?q=vscode&size=24", false, 200},
 		{"suggest", "/search/suggest?q=vscode&limit=8", true, 150},

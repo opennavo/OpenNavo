@@ -192,6 +192,7 @@ pub(crate) fn startup_links(app: &tauri::AppHandle) -> Vec<String> {
 struct State {
     ready: bool,
     pending: VecDeque<DeepLinkEvent>,
+    deferred: VecDeque<Box<dyn FnOnce() + Send>>,
     recent: VecDeque<(String, Instant)>,
     installs: HashMap<String, PendingInstallState>,
     install_order: VecDeque<String>,
@@ -269,6 +270,7 @@ impl Router {
             state: Mutex::new(State {
                 ready: false,
                 pending: VecDeque::new(),
+                deferred: VecDeque::new(),
                 recent: VecDeque::new(),
                 installs: HashMap::new(),
                 install_order: VecDeque::new(),
@@ -353,10 +355,62 @@ impl Router {
             self.receive(input);
         }
     }
+    pub fn is_ready(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.ready)
+    }
+    /// Run `callback` immediately when the main WebView is mounted, or queue it until `ready()`.
+    pub fn when_ready(&self, callback: impl FnOnce() + Send + 'static) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.ready {
+            drop(state);
+            callback();
+        } else {
+            if state.deferred.len() >= 32 {
+                state.deferred.pop_front();
+            }
+            state.deferred.push_back(Box::new(callback));
+        }
+    }
     pub fn loading(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.ready = false;
         }
+    }
+    pub fn has_pending_activity(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| Self::state_has_pending_activity(&state))
+    }
+    fn state_has_pending_activity(state: &State) -> bool {
+        !state.pending.is_empty()
+            || !state.deferred.is_empty()
+            || state.installs.values().any(|pending| {
+                pending.current
+                    || matches!(
+                        pending.kind,
+                        PendingInstallKind::Collection {
+                            resolving: true,
+                            ..
+                        }
+                    )
+            })
+    }
+    /// Atomically transitions `ready` to `false` only if `MAIN_RECLAIM_GEN` still matches `generation`
+    /// and no deep-link navigation/deferred callback/active install is in flight while holding `self.state`.
+    pub(crate) fn begin_reclaim_if_current(&self, generation: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if MAIN_RECLAIM_GEN.load(Ordering::Acquire) != generation
+            || Self::state_has_pending_activity(&state)
+        {
+            return false;
+        }
+        state.ready = false;
+        true
     }
     pub fn ready(&self) {
         let Ok(mut state) = self.state.lock() else {
@@ -364,9 +418,13 @@ impl Router {
         };
         state.ready = true;
         let pending: Vec<_> = state.pending.drain(..).collect();
+        let deferred: Vec<_> = state.deferred.drain(..).collect();
         drop(state);
         for event in pending {
             (self.sink)(CoreEvent::Deeplink(event));
+        }
+        for callback in deferred {
+            callback();
         }
     }
     /// Delivers a route without presenting the main window. Callers that already showed it (the monitor
@@ -654,12 +712,125 @@ fn fit_main_to_work_area<R: tauri::Runtime>(
     Ok(())
 }
 
+static MAIN_RECLAIM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAIN_PENDING_RECLAIM_DESTROYS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const MAIN_IDLE_RECLAIM_SECS: u64 = 30;
+
+/// Consumes one expected `WindowEvent::Destroyed` queued by background idle reclamation of `main`.
+pub(crate) fn take_reclaiming_main_destroy() -> bool {
+    use std::sync::atomic::Ordering;
+    MAIN_PENDING_RECLAIM_DESTROYS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            count.checked_sub(1)
+        })
+        .is_ok()
+}
+
+/// Ensures the `main` WebView exists, building it lazily from `tauri.conf.json` when resident mode
+/// started `--hidden` or after background idle reclamation destroyed an unused hidden WebView.
+pub fn ensure_main_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<tauri::WebviewWindow<R>, AppError> {
+    use std::sync::atomic::Ordering;
+    MAIN_RECLAIM_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(window) = app.get_webview_window("main") {
+        return Ok(window);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .ok_or_else(|| AppError::new("E_UNKNOWN", "main_window_missing"))?;
+    if let Some(router) = app.try_state::<Arc<Router>>() {
+        router.loading();
+    }
+    let builder = tauri::WebviewWindowBuilder::from_config(app, config).map_err(|error| {
+        AppError::new("E_UNKNOWN", "main_window_config").with_detail(error.to_string())
+    })?;
+    let window = builder.visible(false).build().map_err(|error| {
+        AppError::new("E_UNKNOWN", "main_window_build").with_detail(error.to_string())
+    })?;
+    crate::settings::sync_main_background_window(&window);
+    let _ = tauri_plugin_window_state::WindowExt::restore_state(
+        &window,
+        tauri_plugin_window_state::StateFlags::SIZE
+            | tauri_plugin_window_state::StateFlags::POSITION,
+    );
+    if let Some(sampler) = app.try_state::<Arc<crate::monitor::sampler::Sampler>>() {
+        let _ = crate::monitor::register_window(&window, &sampler);
+        sampler.set_window_visible("main", false);
+    }
+    Ok(window)
+}
+
+/// Schedule reclamation of the hidden `main` WebView after `MAIN_IDLE_RECLAIM_SECS` of inactivity,
+/// releasing its `WebKit.WebContent` process (~80–180 MB RSS) while resident in the menu bar.
+pub fn schedule_main_reclaim(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    let generation = MAIN_RECLAIM_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(MAIN_IDLE_RECLAIM_SECS)).await;
+        if MAIN_RECLAIM_GEN.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let ui = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if MAIN_RECLAIM_GEN.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let Some(window) = ui.get_webview_window("main") else {
+                return;
+            };
+            if window.is_visible().unwrap_or(false) {
+                return;
+            }
+            let busy = ui
+                .try_state::<Arc<crate::lifecycle::Lifecycle>>()
+                .is_some_and(|l| l.confirmation_pending())
+                || ui
+                    .try_state::<Arc<crate::confirmation::ConfirmationService>>()
+                    .is_some_and(|s| s.has_pending_activity())
+                || ui
+                    .try_state::<Arc<Router>>()
+                    .is_some_and(|r| r.has_pending_activity())
+                || ui
+                    .try_state::<Arc<crate::core::DesktopCore>>()
+                    .is_some_and(|core| {
+                        core.queue
+                            .security
+                            .has_pending_paste(crate::security::now())
+                    });
+            if busy {
+                schedule_main_reclaim(&ui);
+                return;
+            }
+            if let Some(router) = ui.try_state::<Arc<Router>>() {
+                if !router.begin_reclaim_if_current(generation) {
+                    return;
+                }
+            } else if MAIN_RECLAIM_GEN.load(Ordering::Acquire) != generation {
+                return;
+            }
+            MAIN_PENDING_RECLAIM_DESTROYS.fetch_add(1, Ordering::AcqRel);
+            if window.destroy().is_err() {
+                let _ = MAIN_PENDING_RECLAIM_DESTROYS.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |count| count.checked_sub(1),
+                );
+            }
+        });
+    });
+}
+
 /// Shows, activates, and focuses the main window. Call on the main thread. A missing window or a failed show is
 /// reported so an explicit "open in main" action can keep its source panel visible and display the error.
 pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), AppError> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| AppError::new("E_UNKNOWN", "main_window_missing"))?;
+    let window = ensure_main_window(app)?;
     // Resize to Welcome before first display to avoid flashing the full app frame.
     let welcome = app
         .try_state::<std::sync::Arc<crate::core::DesktopCore>>()
@@ -702,7 +873,7 @@ pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<
     Ok(())
 }
 
-pub fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+fn show_main_on_main_thread<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     // A hidden resident has no Dock icon; bringing the main window back restores the regular app first.
     crate::resident::set_activation(app, false);
     // Explicit navigation/Dock requests supersede transient menu-bar panels.
@@ -717,6 +888,17 @@ pub fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             error.message
         );
     }
+}
+
+pub fn show_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    MAIN_RECLAIM_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_none() {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || show_main_on_main_thread(&handle));
+        return;
+    }
+    show_main_on_main_thread(app);
 }
 pub fn install(app: &tauri::AppHandle, sink: EventSink, relaunch_links: Vec<String>) {
     use tauri_plugin_deep_link::DeepLinkExt;
@@ -984,5 +1166,47 @@ mod install_request_tests {
             router.begin_install(&pending_id).unwrap_err().code,
             "E_INVALID_ARG"
         );
+    }
+
+    #[test]
+    fn reclaim_guards_track_pending_router_installs_and_consume_async_destroy_tokens_once() {
+        use std::sync::atomic::Ordering;
+        while take_reclaiming_main_destroy() {}
+        assert!(!take_reclaiming_main_destroy());
+        MAIN_PENDING_RECLAIM_DESTROYS.fetch_add(1, Ordering::AcqRel);
+        assert!(take_reclaiming_main_destroy());
+        assert!(!take_reclaiming_main_destroy());
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let router = Router::new(
+            Arc::new(move |event| {
+                if let CoreEvent::Deeplink(link) = event {
+                    sink_events.lock().unwrap().push(link);
+                }
+            }),
+            Arc::new(|| {}),
+        );
+        router.ready();
+        assert!(!router.has_pending_activity());
+
+        router.receive("opennavo://collection/dev-setup?action=install");
+        let pending_id = events
+            .lock()
+            .unwrap()
+            .pop()
+            .and_then(|e| e.pending_id)
+            .unwrap();
+        assert!(!router.has_pending_activity());
+
+        // Resolving a collection marks the router busy and blocks idle reclaim.
+        let _ = router.begin_install(&pending_id).unwrap();
+        assert!(router.has_pending_activity());
+        let current_gen = MAIN_RECLAIM_GEN.load(Ordering::Acquire);
+        assert!(!router.begin_reclaim_if_current(current_gen));
+        assert!(router.is_ready());
+
+        router.cancel_install(&pending_id);
+        assert!(!router.has_pending_activity());
     }
 }

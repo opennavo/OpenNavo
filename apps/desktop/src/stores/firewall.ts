@@ -85,6 +85,14 @@ export const useFirewallStore = defineStore('firewall', () => {
   // after not responding, so a tab that failed to load does not stay in error.
   const followers = new Map<FirewallView, number>();
   const followed = (view: FirewallView) => (followers.get(view) ?? 0) > 0;
+  const followsActivity = () => followed('activity');
+  const activityClearedListeners = new Set<() => void>();
+  function onActivityCleared(listener: () => void) {
+    activityClearedListeners.add(listener);
+    return () => {
+      activityClearedListeners.delete(listener);
+    };
+  }
   /** A panel follows what it shows while it is on screen; call the returned function when it goes away. */
   function follow(...views: FirewallView[]) {
     for (const view of views) followers.set(view, (followers.get(view) ?? 0) + 1);
@@ -107,8 +115,13 @@ export const useFirewallStore = defineStore('firewall', () => {
 
   /** Live rows go on top (a merged row moves up with its new count); past `limit` the oldest rows drop off. */
   function mergeActivity(rows: readonly FirewallEvent[], live: readonly FirewallEvent[], limit: number) {
-    const fresh = new Set(live.map(event => event.id));
-    const merged = [...[...live].sort(newestFirst), ...rows.filter(event => !fresh.has(event.id))];
+    const uniqueLive = new Map<string, FirewallEvent>();
+    for (const event of live) {
+      const prev = uniqueLive.get(event.id);
+      if (!prev || newestFirst(event, prev) <= 0) uniqueLive.set(event.id, event);
+    }
+    const dedupedLive = [...uniqueLive.values()].sort(newestFirst);
+    const merged = [...dedupedLive, ...rows.filter(event => !uniqueLive.has(event.id))];
     return { rows: merged.slice(0, limit), trimmed: merged.length > limit };
   }
 
@@ -353,6 +366,7 @@ export const useFirewallStore = defineStore('firewall', () => {
   async function clearActivity() {
     if (!(await usePermissionGateStore().require({ feature: 'firewall' }))) return false;
     await unwrap(commands.firewallEventsClear());
+    for (const listener of activityClearedListeners) listener();
     activityRevision += 1;
     activity.value = [];
     activityMore.value = false;
@@ -436,6 +450,8 @@ export const useFirewallStore = defineStore('firewall', () => {
     installed,
     on,
     follow,
+    followsActivity,
+    onActivityCleared,
     loadStatus,
     loadSettings,
     loadRules,

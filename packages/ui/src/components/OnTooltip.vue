@@ -67,14 +67,21 @@ async function place() {
   positioned.value = true;
 }
 
+const PASSIVE = { passive: true } as const;
+const CAPTURE_PASSIVE = { capture: true, passive: true } as const;
+
 function listen(active: boolean) {
-  const method = active ? 'addEventListener' : 'removeEventListener';
-  window[method]('scroll', hide, true);
-  window[method]('resize', hide);
-  if (active) window.addEventListener('keydown', onKeydown);
-  else window.removeEventListener('keydown', onKeydown);
-  if (active && props.toggleOnClick) window.addEventListener('pointerdown', onOutsidePointer, true);
-  else window.removeEventListener('pointerdown', onOutsidePointer, true);
+  if (active) {
+    window.addEventListener('scroll', hide, CAPTURE_PASSIVE);
+    window.addEventListener('resize', hide, PASSIVE);
+    window.addEventListener('keydown', onKeydown);
+    if (props.toggleOnClick) window.addEventListener('pointerdown', onOutsidePointer, CAPTURE_PASSIVE);
+  } else {
+    window.removeEventListener('scroll', hide, true);
+    window.removeEventListener('resize', hide);
+    window.removeEventListener('keydown', onKeydown);
+    window.removeEventListener('pointerdown', onOutsidePointer, true);
+  }
 }
 
 function show() {
@@ -126,14 +133,11 @@ function describeTrigger() {
 }
 
 onMounted(describeTrigger);
-watch(() => [props.disabled, props.content], describeTrigger);
-watch(
-  () => [props.content, props.placement],
-  () => {
-    if (!props.content) hide();
-    else if (open.value) void place();
-  }
-);
+watch([() => props.disabled, () => props.content, () => props.lazy], describeTrigger);
+watch([() => props.content, () => props.placement], () => {
+  if (!props.content) hide();
+  else if (open.value) void place();
+});
 watch(
   () => props.disabled,
   disabled => {

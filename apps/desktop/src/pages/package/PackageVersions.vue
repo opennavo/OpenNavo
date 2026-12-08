@@ -188,15 +188,35 @@ const moreCount = computed(() =>
   filter.value === 'mine' ? 0 : Math.max(0, (data.value?.total ?? 0) - (data.value?.records.length ?? 0))
 );
 
-function localText(entry: ReleaseEntry) {
-  const task = local.value?.get(entry.version);
-  if (!task?.finishedAt) return null;
-  const time = `${formatDate(task.finishedAt, { locale: appLocale.value })} ${formatTime(task.finishedAt)}`;
-  const seconds = task.startedAt ? Math.max(1, Math.round((task.finishedAt - task.startedAt) / 1000)) : 0;
-  const duration = formatDuration(seconds, { locale: appLocale.value });
-  return task.op === 'upgrade' && task.fromVersion
-    ? { key: 'package.release.localUpgrade', time, from: formatVersion(task.fromVersion), duration }
-    : { key: 'package.release.localInstall', time, from: '', duration };
+interface LocalReleaseNote {
+  key: string;
+  time: string;
+  from: string;
+  duration: string;
+}
+
+const localTextByVersion = computed(() => {
+  const map = new Map<string, LocalReleaseNote>();
+  const tasksByVersion = local.value;
+  if (!tasksByVersion?.size) return map;
+  const loc = appLocale.value;
+  for (const [version, task] of tasksByVersion) {
+    if (!task.finishedAt) continue;
+    const time = `${formatDate(task.finishedAt, { locale: loc })} ${formatTime(task.finishedAt)}`;
+    const seconds = task.startedAt ? Math.max(1, Math.round((task.finishedAt - task.startedAt) / 1000)) : 0;
+    const duration = formatDuration(seconds, { locale: loc });
+    map.set(
+      version,
+      task.op === 'upgrade' && task.fromVersion
+        ? { key: 'package.release.localUpgrade', time, from: formatVersion(task.fromVersion), duration }
+        : { key: 'package.release.localInstall', time, from: '', duration }
+    );
+  }
+  return map;
+});
+
+function localText(entry: ReleaseEntry): LocalReleaseNote | null {
+  return localTextByVersion.value.get(entry.version) ?? null;
 }
 
 const canUpdate = (entry: ReleaseEntry) => entry.isLatest && Boolean(outdated.value) && !outdated.value?.pinned;
@@ -308,6 +328,7 @@ const pinHint = computed(() =>
         :more-count="moreCount"
         :has-local="entry => Boolean(localText(entry))"
         :heading-level="2"
+        lazy-markdown
         @update="update"
         @open-source="openSource"
         @more="pages += 1"

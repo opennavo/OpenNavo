@@ -29,12 +29,15 @@ export function parseBrewfileList(raw: string | null): BrewfileListItem[] {
   }
   if (!Array.isArray(value)) return [];
   const result: BrewfileListItem[] = [];
+  const seen = new Set<string>();
   for (const entry of value) {
     if (typeof entry !== 'object' || entry === null) continue;
     const { kind, token, addedAt } = entry as Record<string, unknown>;
     if (typeof kind !== 'string' || !isPackageKind(kind) || kind !== 'cask') continue;
     if (typeof token !== 'string' || !isValidToken(token)) continue;
-    if (result.some(sameItem(kind, token))) continue;
+    const key = `${kind}:${token}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     result.push({ kind, token, addedAt: typeof addedAt === 'string' ? addedAt : '' });
     if (result.length === BREWFILE_MAX) break;
   }

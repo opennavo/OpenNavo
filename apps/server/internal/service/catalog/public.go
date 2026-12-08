@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -160,8 +161,24 @@ func (s *PublicService) List(ctx context.Context, f store.PublicFilter) (Summary
 	if !ValidPage(f.Current, f.Size, 100) {
 		return SummaryPage{}, domain.Validation()
 	}
-	rows, total, err := s.Store.PublicPackages(ctx, f)
-	return SummaryPage{f.Current, f.Size, total, Summaries(rows)}, err
+	key := fmt.Sprintf("%s%s:%s:%s:%s:%s:%d:%d:%t:%t:%t%s",
+		cache.PackageListPrefix,
+		url.QueryEscape(f.Kind),
+		url.QueryEscape(f.Category),
+		url.QueryEscape(f.Sort),
+		url.QueryEscape(f.Period),
+		url.QueryEscape(f.Locale),
+		f.Current,
+		f.Size,
+		f.IncludeFonts,
+		f.IncludeLibraries,
+		f.IncludeDisabled,
+		domain.LinksCacheKey(ctx),
+	)
+	return cache.ReadThrough(ctx, s.Cache, key, cache.PackageDetailTTL, func(ctx context.Context) (SummaryPage, error) {
+		rows, total, err := s.Store.PublicPackages(ctx, f)
+		return SummaryPage{f.Current, f.Size, total, Summaries(rows)}, err
+	})
 }
 func (s *PublicService) Categories(ctx context.Context, locale string) ([]publicapi.CategoryNode, error) {
 	return cache.ReadThrough(ctx, s.Cache, "c:cat:tree:c2:"+locale+domain.LinksCacheKey(ctx), 30*time.Minute, func(ctx context.Context) ([]publicapi.CategoryNode, error) {
@@ -244,18 +261,18 @@ func (s *PublicService) Home(ctx context.Context, locale string, requestedSize .
 }
 func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) (publicapi.PackageDetail, error) {
 	s = s.cacheScope(ctx)
-	d, err := cache.ReadThrough(ctx, s.Cache, cache.PackageDetailPrefix+kind+":"+token+":"+locale+domain.LinksCacheKey(ctx), cache.PackageDetailTTL, func(ctx context.Context) (publicapi.PackageDetail, error) {
+	cached, err := cache.ReadThrough(ctx, s.Cache, cache.PackageDetailPrefix+kind+":"+token+":"+locale+domain.LinksCacheKey(ctx), cache.PackageDetailTTL, func(ctx context.Context) (cachedPackageDetail, error) {
 		p, err := s.Store.PublicPackage(ctx, kind, token, locale)
 		if err != nil {
-			return publicapi.PackageDetail{}, notFound(err)
+			return cachedPackageDetail{}, notFound(err)
 		}
 		base, err := json.Marshal(summary(p))
 		if err != nil {
-			return publicapi.PackageDetail{}, err
+			return cachedPackageDetail{}, err
 		}
 		var d publicapi.PackageDetail
 		if err = json.Unmarshal(base, &d); err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		d.Names = nonnil(p.Names)
 		d.Tap = p.Tap
@@ -265,7 +282,7 @@ func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) 
 		d.Developer = p.Meta.Developer
 		collision, err := s.Store.PackageNameCollides(ctx, p)
 		if err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		if collision {
 			d.DisplayName = disambiguatedName(d.DisplayName, p.Token, p.Meta.Developer)
@@ -292,7 +309,7 @@ func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) 
 		}
 		metadata, platforms, err := platformData(p)
 		if err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		// Link rows omit the architecture columns, and those columns default to true.
 		// Unknown support must not be published as Apple silicon and Intel.
@@ -307,7 +324,7 @@ func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) 
 			d.Categories = append(d.Categories, publicapi.CategoryRef{SourceLocale: localePointer(c.SourceLocale), MachineTranslated: boolPointer(c.MachineTranslated), Slug: c.Slug, Name: c.Name, Icon: c.Icon})
 		}
 		if err := json.Unmarshal(p.Artifacts, &d.Artifacts); err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		d.Artifacts.Apps = nonnil(d.Artifacts.Apps)
 		d.Artifacts.Binaries = nonnil(d.Artifacts.Binaries)
@@ -351,49 +368,55 @@ func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) 
 			}
 			d.FormulaeUrl = d.SourceUrl
 		}
+		records, err := s.Store.FactRecords(ctx, p.ID)
+		if err != nil {
+			return cachedPackageDetail{PackageDetail: d}, err
+		}
+		var meta *detailCacheMeta
 		if kind == "cask" || kind == "link" {
-			if d.Indexing, d.VersionCommittedAt, err = s.indexing(ctx, token, locale); err != nil {
-				return d, err
+			if d.Indexing, d.VersionCommittedAt, meta, err = s.indexingWithMeta(ctx, p, locale, records); err != nil {
+				return cachedPackageDetail{PackageDetail: d}, err
 			}
 			if err := s.appFacts(ctx, &d, p.ID, locale); err != nil {
-				return d, err
+				return cachedPackageDetail{PackageDetail: d}, err
 			}
 			if err := s.sourceFacts(ctx, &d, p.ID); err != nil {
-				return d, err
+				return cachedPackageDetail{PackageDetail: d}, err
 			}
 			related, err := s.packageArticles(ctx, p.ID, locale)
 			if err != nil {
-				return d, err
+				return cachedPackageDetail{PackageDetail: d}, err
 			}
 			d.Articles = &related
 			collections, err := s.Store.PackageCollections(ctx, p.ID, locale)
 			if err != nil {
-				return d, err
+				return cachedPackageDetail{PackageDetail: d}, err
 			}
 			d.Collections = &collections
 			if d.SeoOverride, err = s.seoOverride(ctx, p.ID, locale); err != nil {
-				return d, err
+				return cachedPackageDetail{PackageDetail: d}, err
 			}
 		}
 		shots, err := s.Store.PublicScreenshots(ctx, p.ID, locale)
 		if err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		if err = json.Unmarshal(shots, &d.Screenshots); err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		releaseCount, releaseStats, latestRelease, err := s.releaseOverview(ctx, p.ID, kind, token, locale)
 		if err != nil {
-			return d, err
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
 		d.ReleaseCount = releaseCount
 		d.ReleaseStats = &releaseStats
 		d.LatestRelease = latestRelease
-		if err := s.normalizedFacts(ctx, &d, p, locale); err != nil {
-			return d, err
+		if err := s.normalizedFactsWithRecords(ctx, &d, p, locale, records); err != nil {
+			return cachedPackageDetail{PackageDetail: d}, err
 		}
-		return d, nil
+		return cachedPackageDetail{PackageDetail: d, CacheMeta: meta}, nil
 	})
+	d := cached.PackageDetail
 	if err != nil {
 		return d, err
 	}
@@ -404,16 +427,18 @@ func (s *PublicService) Detail(ctx context.Context, kind, token, locale string) 
 	if err := refreshFacts(&d, now); err != nil {
 		return d, err
 	}
-	if err := s.refreshIntentPages(ctx, token, locale, &d); err != nil {
+	if err := s.refreshIntentPagesWithMeta(ctx, token, locale, now, &d, cached.CacheMeta); err != nil {
 		return d, err
 	}
-	enabled, err := s.Store.AppIntegrationsEnabled(ctx)
-	if err != nil {
-		return d, err
-	}
-	if !enabled && d.Facts != nil {
-		empty := []publicapi.AppIntegrationFact{}
-		d.Facts.Integrations = &empty
+	if d.Facts != nil && d.Facts.Integrations != nil && len(*d.Facts.Integrations) > 0 {
+		enabled, err := s.appIntegrationsEnabled(ctx)
+		if err != nil {
+			return d, err
+		}
+		if !enabled {
+			empty := []publicapi.AppIntegrationFact{}
+			d.Facts.Integrations = &empty
+		}
 	}
 	if d.LatestRelease != nil && d.LatestRelease.Compatibility != nil {
 		raw, err := json.Marshal(d.LatestRelease.Compatibility)
@@ -755,17 +780,21 @@ func (s *PublicService) Rankings(ctx context.Context, f store.PublicFilter) (Ran
 	})
 }
 func (s *PublicService) Lookup(ctx context.Context, items []publicapi.PackageRef, locale string) ([]publicapi.LookupItem, error) {
-	out := make([]publicapi.LookupItem, 0, len(items))
+	s = s.cacheScope(ctx)
 	for _, item := range items {
 		if item.Kind == publicapi.PackageKindFormula {
 			return nil, notFound(gorm.ErrRecordNotFound)
 		}
-		p, err := s.Store.PublicPackage(ctx, string(item.Kind), item.Token, locale)
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
-		}
-		row := publicapi.LookupItem{Kind: item.Kind, Token: item.Token, Found: err == nil}
-		if row.Found {
+	}
+	packages, err := s.Store.PublicPackagesByRef(ctx, items, locale)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]publicapi.LookupItem, 0, len(items))
+	for _, item := range items {
+		p, found := packages[string(item.Kind)+":"+item.Token]
+		row := publicapi.LookupItem{Kind: item.Kind, Token: item.Token, Found: found}
+		if found {
 			sum := summary(p)
 			row.SourceLocale = sum.SourceLocale
 			row.MachineTranslated = sum.MachineTranslated
@@ -774,12 +803,12 @@ func (s *PublicService) Lookup(ctx context.Context, items []publicapi.PackageRef
 			row.AutoUpdates = &p.AutoUpdates
 			row.Deprecated = &p.Deprecated
 			row.Disabled = &p.Disabled
-			releases, err := s.ReleasePage(ctx, string(item.Kind), item.Token, locale, 1, 1, false)
+			all, _, err := s.cachedTimeline(ctx, p.ID, string(item.Kind), item.Token, locale)
 			if err != nil {
 				return nil, err
 			}
-			if len(releases.Records) > 0 {
-				entry := releases.Records[0]
+			if len(all) > 0 {
+				entry := all[0]
 				row.LatestRelease = &struct {
 					PublishedAt *time.Time `json:"publishedAt,omitempty"`
 					Summary     *string    `json:"summary,omitempty"`
@@ -960,39 +989,6 @@ func fillStoredNotes(rows []store.IndexRow, states []store.PageState) {
 	}
 }
 
-// indexing is the WP11 decision for one cask's pages, plus the Homebrew commit time of its current
-// version. Both are nil for unknown tokens.
-func (s *PublicService) indexing(ctx context.Context, token, locale string) (*publicapi.PackageIndexing, *time.Time, error) {
-	row, found, err := s.Store.IndexRowByToken(ctx, token)
-	if err != nil || !found {
-		return nil, nil, err
-	}
-	policy, err := s.Store.IndexPolicy(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	rows := []store.IndexRow{row}
-	if err := s.Store.PopulatePageNotes(ctx, rows, 1); err != nil {
-		return nil, nil, err
-	}
-	if err := s.Store.PopulateIntentEligibility(ctx, rows, policy, s.WebBaseURL); err != nil {
-		return nil, nil, err
-	}
-	row = rows[0]
-	pages := packagePages(row, locale, policy)
-	decision := seo.Decide(row.Facts(), policy)
-	var reason *string
-	if pages.Overview.Reason != "" {
-		reason = &pages.Overview.Reason
-	}
-	settings, err := s.Store.SEOSettings(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	merged := row.Kind == "cask"
-	redirect := merged && settings.Settings.Pages.DetailsRedirect && seo.DecisionRobots(string(pages.Overview.Robots)).Index
-	return &publicapi.PackageIndexing{DetailsMerged: &merged, DetailsRedirect: &redirect, Indexable: seo.DecisionRobots(string(pages.Overview.Robots)).Index, Reason: reason, Locales: pages.Overview.Hreflang, Enforced: decision.Enforced, NotesCount: row.NotesCount, Pages: pages}, row.CommittedAt, nil
-}
 func (s *PublicService) Config(ctx context.Context, platform, version, locale string) (publicapi.ClientConfig, error) {
 	if platform == "desktop" && version == "" {
 		return publicapi.ClientConfig{}, domain.Validation()

@@ -51,14 +51,17 @@ function toggle(row: SignatureRow, on: boolean) {
 
 // Rows are grouped by their most serious problem, so what a problem means is said once for the group, not on every row.
 const groups = computed(() => {
-  const list: { issue: SignatureRow['issues'][number]; rows: SignatureRow[] }[] = [];
+  const byIssue = new Map<
+    SignatureRow['issues'][number],
+    { issue: SignatureRow['issues'][number]; rows: SignatureRow[] }
+  >();
   for (const row of rows.value) {
     const issue = row.issues[0]!;
-    const group = list.find(item => item.issue === issue);
+    const group = byIssue.get(issue);
     if (group) group.rows.push(row);
-    else list.push({ issue, rows: [row] });
+    else byIssue.set(issue, { issue, rows: [row] });
   }
-  return list;
+  return [...byIssue.values()];
 });
 const whyNot = (row: SignatureRow) =>
   !row.app

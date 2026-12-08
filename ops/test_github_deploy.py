@@ -299,6 +299,8 @@ class DeployTests(unittest.TestCase):
                 self.assertNotIn('ports', candidate['services']['image-cache'])
                 expected_host = 'web-default-' + obj.release if use_alias else obj.services['web']
                 self.assertEqual(candidate['services']['worker']['environment'], {
+                    'DB_MAX_OPEN_CONNS': '${DB_MAX_OPEN_CONNS:-20}',
+                    'GOMEMLIMIT': '750MiB',
                     'WEB_INTERNAL_URL': 'http://' + expected_host + ':9091',
                     'WEB_INTERNAL_SECRET': '${WEB_INTERNAL_SECRET}', 'OTHER_SETTING': 'unchanged'})
                 self.assertEqual(json.loads(rolling.read_text()), overlay)
@@ -325,6 +327,8 @@ class DeployTests(unittest.TestCase):
             with self.subTest(environment=environment), tempfile.TemporaryDirectory() as root:
                 obj, candidate = prepare_on_host(root, environment)
                 self.assertEqual(candidate['services'][obj.services['api']]['environment'], {
+                    'DB_MAX_OPEN_CONNS': '${DB_MAX_OPEN_CONNS:-20}',
+                    'GOMEMLIMIT': '600MiB',
                     'TRUSTED_PROXIES': trusted_expected,
                     'USAGE_COUNTRY_TRUSTED_PROXIES': usage_expected,
                 })

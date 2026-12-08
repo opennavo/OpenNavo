@@ -22,13 +22,16 @@ export interface OnVersionTimelineProps {
   headingLevel?: 2 | 3 | 4;
   /** Web (F6): passed to every entry for its macOS compatibility row. */
   compatibilityLabels?: OnVersionCompatibilityLabels;
+  /** Defer rendering markdown slots in collapsed entries until expanded. */
+  lazyMarkdown?: boolean;
 }
 
 const props = withDefaults(defineProps<OnVersionTimelineProps>(), {
   installedVersion: null,
   expandedCount: 3,
   moreCount: 0,
-  headingLevel: 3
+  headingLevel: 3,
+  lazyMarkdown: false
 });
 
 const emit = defineEmits<{
@@ -98,6 +101,7 @@ function marker(entry: ReleaseEntry, index: number) {
           :can-update="canUpdate?.(entry) ?? false"
           :heading-level="headingLevel"
           :compatibility-labels="compatibilityLabels"
+          :lazy-markdown="lazyMarkdown"
           @toggle="toggle(entry.version)"
           @update="emit('update', entry)"
           @open-source="event => emit('openSource', entry, event)"

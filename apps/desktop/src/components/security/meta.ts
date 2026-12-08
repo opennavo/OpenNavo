@@ -1,4 +1,4 @@
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import { cachedFileSrc } from '@/stores/localApps';
 import type { OnChipTone } from '@opennavo/ui';
 import type { PostureCheck, StartupCategory, StartupItem, StartupOwner } from '@/ipc/bindings';
 
@@ -69,8 +69,7 @@ export function startupApps(
 }
 
 /** Icon Rust exported into the asset-protocol cache; browser mode (dev:web) falls back to letter tiles. */
-export const ownerIcon = (owner: StartupOwner | null) =>
-  owner?.iconPath && isTauri() ? convertFileSrc(owner.iconPath) : null;
+export const ownerIcon = (owner: StartupOwner | null) => cachedFileSrc(owner?.iconPath);
 
 /** The program a row without an app runs, for its terminal tile: "redis-server", ".zshrc". */
 export const programName = (item: StartupItem) => (item.program ?? item.path).split('/').pop() ?? item.name;

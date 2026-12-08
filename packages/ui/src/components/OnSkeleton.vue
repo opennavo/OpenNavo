@@ -42,24 +42,35 @@ const rows = computed(() => Math.max(1, props.lines ?? 1));
 </template>
 
 <style>
-/* Shimmer: cardAlt base, raised highlight, 1.4-second linear loop; base.css stops it for reduced motion. */
+/* Shimmer: cardAlt base, GPU-composited raised highlight sweep, 1.4-second linear loop; base.css stops it for reduced motion. */
 .on-skeleton {
-  background: linear-gradient(
-    90deg,
-    var(--on-surface-card-alt) 25%,
-    var(--on-surface-raised) 50%,
-    var(--on-surface-card-alt) 75%
-  );
-  background-size: 200% 100%;
+  position: relative;
+  overflow: hidden;
+  background-color: var(--on-surface-card-alt);
+}
+
+.on-skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, var(--on-surface-raised) 50%, transparent 100%);
+  transform: translateX(-100%);
+  will-change: transform;
   animation: on-skeleton-shimmer 1.4s linear infinite;
 }
 
 @keyframes on-skeleton-shimmer {
   from {
-    background-position: 100% 0;
+    transform: translateX(-100%);
   }
   to {
-    background-position: -100% 0;
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .on-skeleton::after {
+    display: none;
   }
 }
 </style>

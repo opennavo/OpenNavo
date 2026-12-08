@@ -25,6 +25,70 @@ var converter = sync.OnceValues(loadDictionaries)
 // Other protected literals are excluded globally across text-node boundaries.
 const literalPattern = `\{[^{}]*\}|[A-Za-z][A-Za-z0-9+.-]*://[^\s<>]+|<[^>]+>|@:[A-Za-z0-9_.]+`
 
+const literalRegexpCacheSize = 64
+
+var literalRegexps = struct {
+	mu      sync.RWMutex
+	entries map[string]*regexp.Regexp
+	ring    [literalRegexpCacheSize]string
+	next    int
+}{entries: make(map[string]*regexp.Regexp, literalRegexpCacheSize)}
+
+func literalRegexp(pattern string) *regexp.Regexp {
+	literalRegexps.mu.RLock()
+	cached := literalRegexps.entries[pattern]
+	literalRegexps.mu.RUnlock()
+	if cached != nil {
+		return cached
+	}
+	compiled := regexp.MustCompile(pattern)
+	literalRegexps.mu.Lock()
+	defer literalRegexps.mu.Unlock()
+	if existing := literalRegexps.entries[pattern]; existing != nil {
+		return existing
+	}
+	if old := literalRegexps.ring[literalRegexps.next]; old != "" {
+		delete(literalRegexps.entries, old)
+	}
+	literalRegexps.ring[literalRegexps.next] = pattern
+	literalRegexps.next = (literalRegexps.next + 1) % literalRegexpCacheSize
+	literalRegexps.entries[pattern] = compiled
+	return compiled
+}
+
+func buildLiteralPattern(protected []string) string {
+	if len(protected) == 0 {
+		return literalPattern
+	}
+	terms := make([]string, 0, len(protected))
+	for _, term := range protected {
+		if term != "" {
+			terms = append(terms, term)
+		}
+	}
+	if len(terms) == 0 {
+		return literalPattern
+	}
+	sort.Slice(terms, func(i, j int) bool {
+		if len(terms[i]) != len(terms[j]) {
+			return len(terms[i]) > len(terms[j])
+		}
+		return terms[i] < terms[j]
+	})
+	var b strings.Builder
+	b.WriteString(literalPattern)
+	prev := ""
+	for _, term := range terms {
+		if term == prev {
+			continue
+		}
+		prev = term
+		b.WriteByte('|')
+		b.WriteString(regexp.QuoteMeta(term))
+	}
+	return b.String()
+}
+
 // Text converts the prose of input with OpenCC s2twp, then applies OpenNavo's Taiwan wording to the
 // converted prose. Protected terms, placeholders, URLs, tags, code and Markdown syntax stay as given.
 func Text(input string, protected []string) (string, error) {
@@ -40,15 +104,7 @@ func Text(input string, protected []string) (string, error) {
 		converted, err := dictionaries.Convert(prose)
 		return applyTerms(converted, rules), err
 	}
-	terms := append([]string{}, protected...)
-	sort.Slice(terms, func(i, j int) bool { return len(terms[i]) > len(terms[j]) })
-	pattern := literalPattern
-	for _, term := range terms {
-		if term != "" {
-			pattern += "|" + regexp.QuoteMeta(term)
-		}
-	}
-	literals := regexp.MustCompile(pattern).FindAllStringIndex(input, -1)
+	literals := literalRegexp(buildLiteralPattern(protected)).FindAllStringIndex(input, -1)
 	var out strings.Builder
 	cursor := 0
 	for _, span := range proseSpans(input) {

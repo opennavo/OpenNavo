@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue';
-import OnAppIcon from './OnAppIcon.vue';
 import type { OnAppIconKind } from './OnAppIcon.vue';
-import OnChip from './OnChip.vue';
 import type { OnChipTone } from './OnChip.vue';
+import OnCommandPaletteGroup from './OnCommandPaletteGroup.vue';
 import OnDialogShell from './OnDialogShell.vue';
 import OnIcon from './OnIcon.vue';
 import { useUiMessages } from '../composables/locale';
@@ -84,18 +83,35 @@ const footer = computed(
     ]
 );
 
-// Reset to first item when results change.
-watch(
-  () => flat.value.map(item => item.key).join('\n'),
-  () => {
+// Reset to first item when results change without allocating joined key strings on every render.
+let previousKeys = flat.value.map(item => item.key);
+
+watch(flat, items => {
+  const same = items.length === previousKeys.length && items.every((item, index) => item.key === previousKeys[index]);
+  if (!same) {
+    previousKeys = items.map(item => item.key);
     activeIndex.value = 0;
   }
-);
+});
+
+let lastPointerX = Number.NaN;
+let lastPointerY = Number.NaN;
+
+function onOptionMousemove(event: MouseEvent, index: number) {
+  if (event.clientX === lastPointerX && event.clientY === lastPointerY) return;
+  lastPointerX = event.clientX;
+  lastPointerY = event.clientY;
+  if (activeIndex.value !== index) activeIndex.value = index;
+}
 
 watch(
   () => props.open,
   open => {
-    if (open) activeIndex.value = 0;
+    if (open) {
+      activeIndex.value = 0;
+      lastPointerX = Number.NaN;
+      lastPointerY = Number.NaN;
+    }
   }
 );
 
@@ -175,62 +191,21 @@ function onKeydown(event: KeyboardEvent) {
       class="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
     >
       <template v-if="flat.length">
-        <div
+        <OnCommandPaletteGroup
           v-for="(group, groupIndex) in groups"
-          v-show="group.items.length"
           :key="group.key"
-          role="group"
-          :aria-labelledby="`${listId}-group-${groupIndex}`"
-          class="p-8px"
-          :class="groupIndex > 0 ? 'pt-0' : ''"
-        >
-          <div
-            :id="`${listId}-group-${groupIndex}`"
-            class="px-10px pb-4px pt-6px text-11px font-600 uppercase tracking-[0.06em] text-ink-tertiary"
-          >
-            {{ group.label }}
-          </div>
-          <div
-            v-for="(item, itemIndex) in group.items"
-            :id="optionId((offsets[groupIndex] ?? 0) + itemIndex)"
-            :key="item.key"
-            role="option"
-            :aria-selected="(offsets[groupIndex] ?? 0) + itemIndex === activeIndex ? 'true' : 'false'"
-            class="flex h-42px cursor-pointer items-center gap-10px rounded-default px-10px text-13px"
-            :class="(offsets[groupIndex] ?? 0) + itemIndex === activeIndex ? 'bg-component-item-active' : ''"
-            @mousemove="activeIndex = (offsets[groupIndex] ?? 0) + itemIndex"
-            @click="choose(item, $event.metaKey || $event.ctrlKey)"
-          >
-            <OnAppIcon
-              v-if="item.app"
-              :kind="item.app.kind"
-              :token="item.app.token"
-              :name="item.app.name"
-              :src="item.app.src"
-              :accent="item.app.accent"
-              :size="26"
-            />
-            <span v-else-if="item.icon" class="inline-flex w-26px shrink-0 justify-center">
-              <OnIcon
-                :name="item.icon"
-                :size="18"
-                :class="item.iconTone === 'accent' ? 'text-brand-salmon' : 'text-ink-secondary'"
-              />
-            </span>
-            <span class="min-w-0 truncate font-600 text-ink-primary" :title="item.label">{{ item.label }}</span>
-            <span v-if="item.description" class="min-w-0 truncate text-12px text-ink-tertiary">{{
-              item.description
-            }}</span>
-            <span class="flex-1"></span>
-            <OnChip v-if="item.badge" class="shrink-0" :tone="item.badgeTone ?? 'accent'">{{ item.badge }}</OnChip>
-            <kbd
-              v-if="item.hint"
-              class="shrink-0 rounded-tiny bg-surface-chip px-6px py-2px font-sans text-11px text-ink-tertiary"
-            >
-              {{ item.hint }}
-            </kbd>
-          </div>
-        </div>
+          :group="group"
+          :group-index="groupIndex"
+          :offset="offsets[groupIndex] ?? 0"
+          :active-index="
+            activeIndex >= (offsets[groupIndex] ?? 0) && activeIndex < (offsets[groupIndex] ?? 0) + group.items.length
+              ? activeIndex
+              : -1
+          "
+          :list-id="listId"
+          @hover="onOptionMousemove"
+          @choose="choose"
+        />
       </template>
       <p v-else class="m-0 px-16px py-28px text-center text-13px text-ink-tertiary" role="status">
         {{ loading ? messages.palette.loading : (emptyText ?? messages.palette.empty) }}

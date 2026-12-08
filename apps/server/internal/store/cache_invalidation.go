@@ -18,7 +18,11 @@ func addCacheInvalidation(ctx context.Context, tx *gorm.DB, key string, patterns
 	}
 	// Updating a pending row also locks it against delivery: a later commit cannot
 	// lose its notification when a concurrent dispatcher acknowledges an older one.
-	return tx.WithContext(ctx).Exec(`INSERT INTO job_outbox(unique_key,job_type,payload) VALUES(?,'cache:invalidate',?::jsonb) ON CONFLICT(unique_key) DO UPDATE SET payload=EXCLUDED.payload,available_at=now()`, "cache:invalidate:"+key, string(payload)).Error
+	if err := tx.WithContext(ctx).Exec(`INSERT INTO job_outbox(unique_key,job_type,payload) VALUES(?,'cache:invalidate',?::jsonb) ON CONFLICT(unique_key) DO UPDATE SET payload=EXCLUDED.payload,available_at=now()`, "cache:invalidate:"+key, string(payload)).Error; err != nil {
+		return err
+	}
+	markOutboxQueued(ctx, tx)
+	return nil
 }
 
 // QueueCacheInvalidation publishes patterns once tx commits. Rows share a key, so use one key per
@@ -34,11 +38,15 @@ func mergeCacheInvalidation(ctx context.Context, tx *gorm.DB, key string, patter
 	if err != nil {
 		return err
 	}
-	return tx.WithContext(ctx).Exec(`INSERT INTO job_outbox(unique_key,job_type,payload) VALUES(?,'cache:invalidate',?::jsonb)
+	if err := tx.WithContext(ctx).Exec(`INSERT INTO job_outbox(unique_key,job_type,payload) VALUES(?,'cache:invalidate',?::jsonb)
  ON CONFLICT(unique_key) DO UPDATE SET payload=(
  SELECT jsonb_agg(pattern ORDER BY pattern) FROM (
  SELECT DISTINCT jsonb_array_elements_text(job_outbox.payload || EXCLUDED.payload) AS pattern
- ) scopes),available_at=now()`, "cache:invalidate:"+key, string(payload)).Error
+ ) scopes),available_at=now()`, "cache:invalidate:"+key, string(payload)).Error; err != nil {
+		return err
+	}
+	markOutboxQueued(ctx, tx)
+	return nil
 }
 
 // BrowseRefreshPattern matches only the fresh marks of the browse directories (c:browse:<version>:<kind>:fresh), never

@@ -44,7 +44,8 @@ fn reply_with_budget(
     cancel: &AtomicBool,
     budget: Duration,
 ) -> Result<String, AppError> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(64);
+    let mut chunk = [0u8; 512];
     let start = Instant::now();
     loop {
         files::canceled(cancel)?;
@@ -53,15 +54,26 @@ fn reply_with_budget(
                 AppError::new("E_AV_ENGINE", "av_scan_too_large").with_detail("scan_time_budget")
             );
         }
-        let mut byte = [0];
-        match stream.read(&mut byte) {
+        match stream.read(&mut chunk) {
             Ok(0) => {
                 return Err(transport(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
                 )));
             }
-            Ok(_) if byte[0] == 0 => return String::from_utf8(bytes).map_err(error),
-            Ok(_) => bytes.push(byte[0]),
+            Ok(n) => {
+                let read = &chunk[..n];
+                if let Some(nul) = read.iter().position(|&b| b == 0) {
+                    if bytes.len() + nul > 16384 {
+                        return Err(error("response limit"));
+                    }
+                    bytes.extend_from_slice(&read[..nul]);
+                    return String::from_utf8(bytes).map_err(error);
+                }
+                if bytes.len() + n > 16384 {
+                    return Err(error("response limit"));
+                }
+                bytes.extend_from_slice(read);
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -73,9 +85,6 @@ fn reply_with_budget(
                 continue;
             }
             Err(e) => return Err(transport(e)),
-        }
-        if bytes.len() > 16384 {
-            return Err(error("response limit"));
         }
     }
 }

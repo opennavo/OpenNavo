@@ -38,10 +38,16 @@ export function shownChip(asset: LinkAssetInfo): LinkAssetInfo['arch'] {
 
 const ARCH_RANK = { universal: 0, arm64: 1, x86_64: 2 } as const;
 
+function assetRank(asset: LinkAssetInfo): number {
+  return (isMacInstaller(asset) ? 0 : 4) + (asset.arch === null ? 3 : ARCH_RANK[asset.arch]);
+}
+
 /** Mac installers before other files; universal, then Apple silicon, then Intel, then files that name no chip. */
 function sorted<A extends LinkAssetInfo>(assets: readonly A[]): A[] {
-  const rank = (asset: A) => (isMacInstaller(asset) ? 0 : 4) + (asset.arch === null ? 3 : ARCH_RANK[asset.arch]);
-  return [...assets].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  return assets
+    .map(asset => ({ asset, rank: assetRank(asset) }))
+    .sort((a, b) => a.rank - b.rank || a.asset.name.localeCompare(b.asset.name))
+    .map(entry => entry.asset);
 }
 
 export interface AssetSelection<A> {
@@ -61,5 +67,6 @@ export interface AssetSelection<A> {
 export function selectAssets<A extends LinkAssetInfo>(assets: readonly A[], chip: MacChip | null): AssetSelection<A> {
   const suitable = assets.filter(asset => isMacInstaller(asset) && fitsChip(asset, chip));
   if (!suitable.length) return { main: sorted(assets), rest: [], narrowed: false };
-  return { main: sorted(suitable), rest: sorted(assets.filter(asset => !suitable.includes(asset))), narrowed: true };
+  const suitableSet = new Set(suitable);
+  return { main: sorted(suitable), rest: sorted(assets.filter(asset => !suitableSet.has(asset))), narrowed: true };
 }

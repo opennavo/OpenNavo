@@ -150,24 +150,30 @@ pub fn top_processes_io(
     disk: bool,
     network: bool,
 ) -> Vec<ProcessInfo> {
+    if items.is_empty() {
+        return items;
+    }
+    let take_top =
+        |indices: &mut Vec<usize>, k: usize, cmp: &dyn Fn(usize, usize) -> std::cmp::Ordering| {
+            if indices.len() > k {
+                indices.select_nth_unstable_by(k - 1, |&a, &b| cmp(a, b));
+                indices.truncate(k);
+            }
+        };
     let mut cpu: Vec<_> = (0..items.len()).collect();
-    cpu.sort_by(|&a, &b| {
+    take_top(&mut cpu, 20, &|a, b| {
         f64::from(items[b].cpu)
             .total_cmp(&f64::from(items[a].cpu))
             .then(items[a].pid.cmp(&items[b].pid))
     });
     let mut memory: Vec<_> = (0..items.len()).collect();
-    memory.sort_by(|&a, &b| {
+    take_top(&mut memory, 20, &|a, b| {
         items[b]
             .memory_bytes
             .cmp(&items[a].memory_bytes)
             .then(items[a].pid.cmp(&items[b].pid))
     });
-    let mut wanted: std::collections::BTreeSet<_> = cpu
-        .into_iter()
-        .take(20)
-        .chain(memory.into_iter().take(20))
-        .collect();
+    let mut wanted: std::collections::BTreeSet<_> = cpu.into_iter().chain(memory).collect();
     for (enabled, disk) in [(disk, true), (network, false)] {
         if enabled {
             let score = |p: &ProcessInfo| {
@@ -189,12 +195,12 @@ pub fn top_processes_io(
                     }
                 })
                 .collect();
-            ranked.sort_by(|&a, &b| {
+            take_top(&mut ranked, 10, &|a, b| {
                 score(&items[b])
                     .total_cmp(&score(&items[a]))
                     .then(items[a].pid.cmp(&items[b].pid))
             });
-            wanted.extend(ranked.into_iter().take(10));
+            wanted.extend(ranked);
         }
     }
     items = items
@@ -252,7 +258,14 @@ impl Deltas {
         }
         if !processes {
             // The CPU baseline stays: reopening within the window limit then shows figures at once, and an older
-            // one is refused by the interval check. The I/O baselines depend on what is being read, so they go.
+            // one is refused by the interval check. Once it ages past MAX_WINDOW_NS, drop the map to reclaim heap.
+            if self.process_capture.is_some_and(|prev| {
+                Capture::now().mono_ns.saturating_sub(prev.mono_ns) > MAX_WINDOW_NS
+            }) {
+                self.processes.clear();
+                self.owed.clear();
+                self.process_capture = None;
+            }
             self.process_disk.clear();
             self.process_net.clear();
             self.disk_pending = false;

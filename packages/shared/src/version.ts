@@ -7,9 +7,18 @@
 // - Comma build numbers participate like dot/underscore/hyphen separators; ignore leading v, surrounding whitespace, and case.
 // - HEAD exceeds fixed versions and equals HEAD; empty/latest are incomparable (null), never implying updates.
 
-type Token = { type: 'number'; value: bigint } | { type: 'word'; rank: number; value: string };
+import { cached } from './cache';
+
+type Token =
+  | { readonly type: 'number'; readonly value: bigint }
+  | { readonly type: 'word'; readonly rank: number; readonly value: string };
 
 const RANK = { alpha: 0, beta: 1, pre: 2, rc: 3, release: 4, post: 5, other: 6 } as const;
+const TOKEN_PATTERN = /(\d+)|([a-z]+)/g;
+const DIGIT_CHAR = /\d/;
+const HEAD_PREFIX = /^head(?:$|[-_.@])/;
+const LEADING_V = /^v(?=\d)/;
+const MAX_VERSION_CACHE = 512;
 
 // A lone a/b may be a patch letter (openssl 1.1.1a); only a following digit makes it alpha/beta.
 function wordRank(word: string, followedByDigit: boolean): number {
@@ -23,27 +32,31 @@ function wordRank(word: string, followedByDigit: boolean): number {
 
 function tokenize(version: string): Token[] {
   const tokens: Token[] = [];
-  const pattern = /(\d+)|([a-z]+)/g;
-  for (const match of version.matchAll(pattern)) {
+  for (const match of version.matchAll(TOKEN_PATTERN)) {
     const [text, digits] = match;
     if (digits !== undefined) {
       tokens.push({ type: 'number', value: BigInt(digits) });
     } else {
       const next = version.charAt(match.index + text.length);
-      tokens.push({ type: 'word', rank: wordRank(text, /\d/.test(next)), value: text });
+      tokens.push({ type: 'word', rank: wordRank(text, DIGIT_CHAR.test(next)), value: text });
     }
   }
   return tokens;
 }
 
-type Parsed = { kind: 'head' } | { kind: 'fixed'; core: bigint[]; suffix: Token[] };
+type Parsed =
+  | { readonly kind: 'head' }
+  | { readonly kind: 'fixed'; readonly core: readonly bigint[]; readonly suffix: readonly Token[] };
 
-function parse(input: string): Parsed | null {
+const HEAD_PARSED: Parsed = { kind: 'head' };
+const parsedVersions = new Map<string, Parsed | null>();
+
+function parseUncached(input: string): Parsed | null {
   const text = input.trim().toLowerCase();
   if (text === '' || text === 'latest') return null;
-  if (/^head(?:$|[-_.@])/.test(text)) return { kind: 'head' };
+  if (HEAD_PREFIX.test(text)) return HEAD_PARSED;
 
-  const tokens = tokenize(text.replace(/^v(?=\d)/, ''));
+  const tokens = tokenize(text.replace(LEADING_V, ''));
   // Numeric core precedes the first letter segment.
   const core: bigint[] = [];
   for (const token of tokens) {
@@ -53,13 +66,17 @@ function parse(input: string): Parsed | null {
   return { kind: 'fixed', core, suffix: tokens.slice(core.length) };
 }
 
+function parse(input: string): Parsed | null {
+  return cached(parsedVersions, MAX_VERSION_CACHE, input, () => parseUncached(input));
+}
+
 function sign(value: number | bigint): -1 | 0 | 1 {
   if (value > 0) return 1;
   if (value < 0) return -1;
   return 0;
 }
 
-function compareCore(left: bigint[], right: bigint[]): -1 | 0 | 1 {
+function compareCore(left: readonly bigint[], right: readonly bigint[]): -1 | 0 | 1 {
   const length = Math.max(left.length, right.length);
   for (let index = 0; index < length; index += 1) {
     const result = sign((left[index] ?? 0n) - (right[index] ?? 0n));

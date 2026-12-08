@@ -121,3 +121,41 @@ fn library_reads_and_update_preferences_do_not_block_ipc_dispatch_on_locks() {
         ));
     }
 }
+
+#[test]
+fn settings_and_locale_reads_do_not_block_ipc_dispatch_on_locks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = DesktopCore::open(
+        tmp.path().join("data"),
+        tmp.path().join("cache"),
+        tmp.path().join("askpass"),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    let app = tauri::test::mock_builder()
+        .manage(core.clone())
+        .invoke_handler(tauri::generate_handler![
+            commands::settings::settings_get,
+            commands::settings::locale_get,
+        ])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    for command in ["settings_get", "locale_get"] {
+        let settings_guard = core.settings.write().unwrap();
+        let (returned, responses, thread) =
+            dispatch(window.as_ref(), command, serde_json::json!({}));
+        let responsive = returned.recv_timeout(Duration::from_secs(2)).is_ok();
+        let waiting = responses.try_recv().is_err();
+        drop(settings_guard);
+        thread.join().unwrap();
+        assert!(responsive, "{command} blocked IPC dispatch");
+        assert!(waiting, "{command} did not wait for its settings lock");
+        assert!(matches!(
+            responses.recv_timeout(Duration::from_secs(5)).unwrap(),
+            tauri::ipc::InvokeResponse::Ok(_)
+        ));
+    }
+}

@@ -10,7 +10,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
 };
 type Ref = *const c_void;
 #[repr(C)]
@@ -45,11 +44,111 @@ unsafe extern "C" {
     fn FSEventStreamInvalidate(stream: Ref);
     fn FSEventStreamRelease(stream: Ref);
 }
+#[repr(C)]
+struct RunLoopSourceContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<unsafe extern "C" fn(Ref) -> Ref>,
+    release: Option<unsafe extern "C" fn(Ref)>,
+    copy_description: Option<unsafe extern "C" fn(Ref) -> Ref>,
+    equal: Option<unsafe extern "C" fn(Ref, Ref) -> u8>,
+    hash: Option<unsafe extern "C" fn(Ref) -> usize>,
+    schedule: Option<unsafe extern "C" fn(*mut c_void, Ref, Ref)>,
+    cancel: Option<unsafe extern "C" fn(*mut c_void, Ref, Ref)>,
+    perform: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[derive(Clone, Copy)]
+struct WakeHandle {
+    run_loop: usize,
+    source: usize,
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRunLoopGetCurrent() -> Ref;
     fn CFRunLoopRunInMode(mode: Ref, seconds: f64, return_after_source: u8) -> i32;
+    fn CFRunLoopStop(rl: Ref);
+    fn CFRunLoopWakeUp(rl: Ref);
+    fn CFRunLoopSourceCreate(
+        allocator: Ref,
+        order: isize,
+        context: *mut RunLoopSourceContext,
+    ) -> Ref;
+    fn CFRunLoopAddSource(rl: Ref, source: Ref, mode: Ref);
+    fn CFRunLoopRemoveSource(rl: Ref, source: Ref, mode: Ref);
+    fn CFRunLoopSourceInvalidate(source: Ref);
+    fn CFRunLoopSourceSignal(source: Ref);
+    fn CFRetain(cf: Ref) -> Ref;
+    fn CFRelease(cf: Ref);
     static kCFRunLoopDefaultMode: Ref;
+}
+
+unsafe extern "C" fn stop_current_run_loop(_: *mut c_void) {
+    unsafe {
+        CFRunLoopStop(CFRunLoopGetCurrent());
+    }
+}
+
+unsafe fn run_until_stopped(
+    stream_stop: &AtomicBool,
+    stream_wake: &std::sync::Mutex<Option<WakeHandle>>,
+    rl: Ref,
+) {
+    let mut source_ctx = RunLoopSourceContext {
+        version: 0,
+        info: std::ptr::null_mut(),
+        retain: None,
+        release: None,
+        copy_description: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(stop_current_run_loop),
+    };
+    let source = unsafe { CFRunLoopSourceCreate(std::ptr::null(), 0, &mut source_ctx) };
+    if source.is_null() {
+        while !stream_stop.load(Ordering::Acquire) {
+            unsafe {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, 0);
+            }
+        }
+        return;
+    }
+    unsafe {
+        CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode);
+    }
+    if let Ok(mut slot) = stream_wake.lock()
+        && !stream_stop.load(Ordering::Acquire)
+    {
+        unsafe {
+            CFRetain(rl);
+            CFRetain(source);
+        }
+        *slot = Some(WakeHandle {
+            run_loop: rl as usize,
+            source: source as usize,
+        });
+    }
+    while !stream_stop.load(Ordering::Acquire) {
+        unsafe {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 0);
+        }
+    }
+    if let Ok(mut slot) = stream_wake.lock()
+        && let Some(handle) = slot.take()
+    {
+        unsafe {
+            CFRelease(handle.source as Ref);
+            CFRelease(handle.run_loop as Ref);
+        }
+    }
+    unsafe {
+        CFRunLoopRemoveSource(rl, source, kCFRunLoopDefaultMode);
+        CFRunLoopSourceInvalidate(source);
+        CFRelease(source);
+    }
 }
 struct Signals {
     applications: Vec<PathBuf>,
@@ -128,16 +227,35 @@ unsafe extern "C" fn changed(
         let _ = signals.sender.try_send(());
     }
 }
-pub struct Guard(Arc<AtomicBool>);
+pub struct Guard {
+    stop: Arc<AtomicBool>,
+    wake: Arc<std::sync::Mutex<Option<WakeHandle>>>,
+}
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.wake.lock() {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = slot.take() {
+                unsafe {
+                    // Latching a version-0 CFRunLoopSource eliminates the lost-wakeup window
+                    // between checking `stream_stop` and entering `CFRunLoopRunInMode`.
+                    CFRunLoopSourceSignal(handle.source as Ref);
+                    CFRunLoopWakeUp(handle.run_loop as Ref);
+                    CFRelease(handle.source as Ref);
+                    CFRelease(handle.run_loop as Ref);
+                }
+            }
+        } else {
+            self.stop.store(true, Ordering::Release);
+        }
     }
 }
 pub fn start(engine: &Arc<Engine>) -> Guard {
     let stop = Arc::new(AtomicBool::new(false));
     let stream_stop = stop.clone();
     let worker_stop = stop.clone();
+    let wake = Arc::new(std::sync::Mutex::new(None));
+    let stream_wake = wake.clone();
     let applications = engine.roots.applications.clone();
     let caskrooms = engine.roots.caskrooms.clone();
     let watched: Vec<_> = applications
@@ -155,10 +273,8 @@ pub fn start(engine: &Arc<Engine>) -> Guard {
     let weak: Weak<Engine> = Arc::downgrade(engine);
     std::thread::spawn(move || {
         while !worker_stop.load(Ordering::Acquire) {
-            match receiver.recv_timeout(Duration::from_millis(500)) {
-                Ok(()) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            if receiver.recv().is_err() {
+                break;
             }
             // Coalesce changes while a scan is running; the stream itself has a 500ms latency.
             while receiver.try_recv().is_ok() {}
@@ -212,15 +328,10 @@ pub fn start(engine: &Arc<Engine>) -> Guard {
                 if stream.is_null() {
                     return;
                 }
-                FSEventStreamScheduleWithRunLoop(
-                    stream,
-                    CFRunLoopGetCurrent(),
-                    kCFRunLoopDefaultMode,
-                );
+                let rl = CFRunLoopGetCurrent();
+                FSEventStreamScheduleWithRunLoop(stream, rl, kCFRunLoopDefaultMode);
                 if FSEventStreamStart(stream) != 0 {
-                    while !stream_stop.load(Ordering::Acquire) {
-                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, 0);
-                    }
+                    run_until_stopped(&stream_stop, &stream_wake, rl);
                     FSEventStreamStop(stream);
                 }
                 FSEventStreamInvalidate(stream);
@@ -228,7 +339,7 @@ pub fn start(engine: &Arc<Engine>) -> Guard {
             }
         })
     });
-    Guard(stop)
+    Guard { stop, wake }
 }
 
 /// General path watcher using the same native bridge. The callback only signals a
@@ -267,6 +378,8 @@ pub(crate) fn watch_paths(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stream_stop = stop.clone();
+    let wake = Arc::new(std::sync::Mutex::new(None));
+    let stream_wake = wake.clone();
     std::thread::spawn(move || {
         objc2::rc::autoreleasepool(|_| {
             let strings: Vec<_> = paths
@@ -299,15 +412,10 @@ pub(crate) fn watch_paths(
                 if stream.is_null() {
                     return;
                 }
-                FSEventStreamScheduleWithRunLoop(
-                    stream,
-                    CFRunLoopGetCurrent(),
-                    kCFRunLoopDefaultMode,
-                );
+                let rl = CFRunLoopGetCurrent();
+                FSEventStreamScheduleWithRunLoop(stream, rl, kCFRunLoopDefaultMode);
                 if FSEventStreamStart(stream) != 0 {
-                    while !stream_stop.load(Ordering::Acquire) {
-                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, 0);
-                    }
+                    run_until_stopped(&stream_stop, &stream_wake, rl);
                     FSEventStreamStop(stream);
                 }
                 FSEventStreamInvalidate(stream);
@@ -315,7 +423,7 @@ pub(crate) fn watch_paths(
             }
         })
     });
-    Guard(stop)
+    Guard { stop, wake }
 }
 
 #[cfg(test)]
@@ -356,6 +464,19 @@ mod tests {
             "/opt/homebrew/Caskroom/zed/.metadata/0.200.1/20261001/Casks/zed.json",
         ] {
             assert!(!check(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn guard_drop_wakes_run_loop_without_lost_wakeup_race() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for step in 0..16 {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            let guard = super::watch_paths(vec![dir.path().to_path_buf()], tx, Box::new(|_| true));
+            if step % 2 == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            drop(guard);
         }
     }
 }

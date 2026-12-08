@@ -21,6 +21,33 @@ type Backend interface {
 	Save(context.Context, string, []byte, time.Duration) error
 }
 
+type Entry struct {
+	Key   string
+	Value []byte
+	TTL   time.Duration
+}
+
+type BatchBackend interface {
+	Backend
+	SaveMany(context.Context, []Entry) error
+}
+
+func SaveMany(ctx context.Context, backend Backend, entries []Entry) error {
+	if backend == nil || len(entries) == 0 {
+		return nil
+	}
+	if batch, ok := backend.(BatchBackend); ok {
+		return batch.SaveMany(ctx, entries)
+	}
+	var firstErr error
+	for _, entry := range entries {
+		if err := backend.Save(ctx, entry.Key, entry.Value, entry.TTL); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func ReadThrough[T any](ctx context.Context, backend Backend, key string, ttl time.Duration, load func(context.Context) (T, error)) (T, error) {
 	backend = Scope(ctx, backend)
 	var value T

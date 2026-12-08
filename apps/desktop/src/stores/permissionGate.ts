@@ -10,6 +10,20 @@ export interface GateRequest {
   resume?: { op: 'install'; trigger: TaskTrigger };
 }
 const storageKey = 'opennavo.permissionGate.resume';
+
+function dedupeTargets(targets: readonly TaskTarget[]): TaskTarget[] {
+  const seen = new Set<string>();
+  const out: TaskTarget[] = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const target = targets[i]!;
+    const key = `${target.kind}/${target.token}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(target);
+    }
+  }
+  return out;
+}
 export const usePermissionGateStore = defineStore('permissionGate', () => {
   const permissions = usePermissionsStore();
   const ready = computed(
@@ -50,10 +64,7 @@ export const usePermissionGateStore = defineStore('permissionGate', () => {
       resumable = {
         feature: 'install',
         resume: request.resume,
-        targets: targets.filter(
-          (target, index) =>
-            targets.findIndex(item => item.kind === target.kind && item.token === target.token) === index
-        )
+        targets: dedupeTargets(targets)
       };
     }
     if (current.value) {
@@ -61,10 +72,7 @@ export const usePermissionGateStore = defineStore('permissionGate', () => {
       current.value = {
         ...current.value,
         ...request,
-        targets: targets.filter(
-          (target, index) =>
-            targets.findIndex(item => item.kind === target.kind && item.token === target.token) === index
-        )
+        targets: dedupeTargets(targets)
       };
     } else {
       current.value = request;
@@ -150,10 +158,7 @@ export const usePermissionGateStore = defineStore('permissionGate', () => {
         ? {
             feature: 'install',
             resume,
-            targets: targets.filter(
-              (target, index) =>
-                targets.findIndex(item => item.kind === target.kind && item.token === target.token) === index
-            )
+            targets: dedupeTargets(targets)
           }
         : { ...current.value, resume: undefined };
     try {
