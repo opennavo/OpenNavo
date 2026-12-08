@@ -856,6 +856,19 @@ def _parse_volume_mount(entry):
     return None, None, ''
 
 
+def compose_volume_entry(entry):
+    """Upgrade a legacy {source,target} overlay volume to the long form Compose requires.
+
+    Overlays written by earlier receivers omitted ``type``. Older Compose versions inferred a
+    bind mount from an absolute source, but current Compose rejects the entry during ``config``.
+    A relative or name-only source remains a named volume.
+    """
+    if isinstance(entry, dict) and 'type' not in entry and entry.get('source') and entry.get('target'):
+        kind = 'bind' if str(entry['source']).startswith('/') else 'volume'
+        return {'type': kind, **entry}
+    return entry
+
+
 def web_assets_route(alias):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', alias):
         raise ValueError('invalid web-assets proxy alias')
@@ -1466,6 +1479,10 @@ class Deployment:
         api_environment.setdefault('USAGE_COUNTRY_TRUSTED_PROXIES', '${CADDY_PROXY_IP:-172.30.80.2}')
         api_environment['TRUSTED_PROXIES'] = merge_public_mcp_trusted_proxy(
             api_environment.get('TRUSTED_PROXIES'), proxy_ips)
+        # Older overlays omit the long-form `type`; current Compose rejects that during `config`.
+        for service in overlay['services'].values():
+            if isinstance(service.get('volumes'), list):
+                service['volumes'] = [compose_volume_entry(entry) for entry in service['volumes']]
         write_private(self.directory / 'rolling.compose.json', overlay)
         (self.directory / 'release.env').write_text(update_env(self.env.read_text(), {
             'SERVER_IMAGE': self.payload['images']['server'], 'WEB_IMAGE': self.payload['images']['web'],

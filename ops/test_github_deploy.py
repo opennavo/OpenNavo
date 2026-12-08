@@ -304,7 +304,9 @@ class DeployTests(unittest.TestCase):
                     'WEB_INTERNAL_URL': 'http://' + expected_host + ':9091',
                     'WEB_INTERNAL_SECRET': '${WEB_INTERNAL_SECRET}', 'OTHER_SETTING': 'unchanged'})
                 self.assertEqual(json.loads(rolling.read_text()), overlay)
-                self.assertEqual(candidate['services'][services['web']], overlay['services'][services['web']])
+                expected_web = json.loads(json.dumps(overlay['services'][services['web']]))
+                expected_web['volumes'] = [deploy.compose_volume_entry(entry) for entry in expected_web['volumes']]
+                self.assertEqual(candidate['services'][services['web']], expected_web)
 
     def test_prepare_gives_an_old_api_service_the_usage_country_proxy_and_keeps_host_values(self):
         # A host provisioned before the setting gets the same value as a fresh install from the base compose.
@@ -3058,6 +3060,53 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
                     'read_only': True,
                 }])
                 self.assertNotIn('volume', admin_mounts[0])
+
+    def test_compose_volume_entry_infers_the_long_form_type(self):
+        self.assertEqual(
+            deploy.compose_volume_entry({'source': '/srv/assets', 'target': '/app/assets'}),
+            {'type': 'bind', 'source': '/srv/assets', 'target': '/app/assets'},
+        )
+        self.assertEqual(
+            deploy.compose_volume_entry({'source': 'data', 'target': '/data'}),
+            {'type': 'volume', 'source': 'data', 'target': '/data'},
+        )
+        typed = {'type': 'volume', 'source': 'data', 'target': '/data'}
+        self.assertIs(deploy.compose_volume_entry(typed), typed)
+        self.assertEqual(deploy.compose_volume_entry('/srv/assets:/app/assets:ro'), '/srv/assets:/app/assets:ro')
+
+    def test_prepare_upgrades_legacy_volumes_before_compose_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / '.env').write_text('PUBLIC_MCP_PROXY_IP=172.30.80.3\nPUBLIC_MCP_PROXY_IP_ALT=172.30.80.4\n')
+            for name in ['deploy', 'releases', 'assets', 'admin']:
+                (directory / name).mkdir()
+            (directory / 'admin.caddy').write_text(':8081 {}')
+            services = {kind: kind + '_previous' for kind in ['api', 'web', 'mcp', 'admin']}
+            (directory / 'deploy/github-state.json').write_text(json.dumps({'services': services}))
+            overlay = {'services': {name: {'environment': {}, 'networks': {}} for name in services.values()}}
+            overlay['services'][services['web']]['volumes'] = [
+                {'source': str(directory / 'assets'), 'target': '/app/.output/public/_nuxt'}]
+            overlay['services'][services['admin']]['volumes'] = [
+                {'source': str(directory / 'admin.caddy'), 'target': '/etc/caddy/Caddyfile'},
+                {'source': str(directory / 'admin'), 'target': '/srv/admin'},
+                {'source': 'admin-state', 'target': '/srv/state'}]
+            (directory / 'deploy/rolling.compose.json').write_text(json.dumps(overlay))
+            (directory / 'current-release.env').write_text('SERVER_IMAGE=old\n')
+            (directory / 'live.caddy').write_text('{$WEB_DOMAIN} {\n\treverse_proxy {\n\t\tdynamic a\n\t}\n}\n')
+            obj = deploy.Deployment({'root': root, 'caddy_file': 'live.caddy', 'caddy_container': 'fixture-caddy',
+                                     'compose_file': 'compose.yml', 'project': 'fixture'}, payload())
+            with patch.object(deploy, 'command', return_value='fixture-container'):
+                obj.prepare(archive())
+            candidate = json.loads((obj.directory / 'rolling.compose.json').read_text())['services']
+            for service in candidate.values():
+                for volume in service.get('volumes', []):
+                    if isinstance(volume, dict):
+                        self.assertIn('type', volume)
+            web = candidate[obj.services['web']]['volumes']
+            self.assertEqual(web, [{'type': 'bind', 'source': str(directory / 'assets'),
+                                    'target': '/app/.output/public/_nuxt'}])
+            admin = candidate[obj.services['admin']]['volumes']
+            self.assertIn({'type': 'volume', 'source': 'admin-state', 'target': '/srv/state'}, admin)
 
     def test_prepare_updates_existing_image_cache_memory_limits(self):
         with tempfile.TemporaryDirectory() as root:
