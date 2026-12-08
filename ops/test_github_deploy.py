@@ -3074,6 +3074,35 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
         self.assertIs(deploy.compose_volume_entry(typed), typed)
         self.assertEqual(deploy.compose_volume_entry('/srv/assets:/app/assets:ro'), '/srv/assets:/app/assets:ro')
 
+    def test_set_memory_limit_pins_both_compose_spellings(self):
+        service = {'mem_limit': '1G', 'deploy': {'resources': {'limits': {'memory': '1G'}}}}
+        deploy.set_memory_limit(service, '768M')
+        self.assertEqual(service['mem_limit'], '768M')
+        self.assertEqual(service['deploy']['resources']['limits']['memory'], '768M')
+
+    def test_application_dependency_remaps_only_release_suffixed_names(self):
+        services = {'api': 'api_new', 'web': 'web_new', 'mcp': 'mcp_new'}
+        self.assertEqual(deploy.application_dependency('api_previous', services), 'api_new')
+        self.assertEqual(deploy.application_dependency('web_previous', services), 'web_new')
+        self.assertEqual(deploy.application_dependency('web-cache', services), 'web-cache')
+        self.assertEqual(deploy.application_dependency('api', services), 'api')
+
+    def test_compose_config_diagnostics_drops_values_and_host_paths(self):
+        text = (
+            'time="..." level=warning msg="The \\"SECRET\\" variable is not set. Defaulting to a blank string."\n'
+            'validating /root/private/rolling.compose.json: services.web.volumes.0 must be a string\n'
+            'error while interpolating services.api.environment.DATABASE_URL: required variable DATABASE_URL '
+            'is missing a value: postgres://user:pass@host/db\n'
+            'service "web" depends on undefined service "api_old"\n'
+        )
+        out = deploy.compose_config_diagnostics(text)
+        self.assertIn('validating overlay: services.web.volumes.0 must be a string', out)
+        self.assertIn('error while interpolating services.api.environment.DATABASE_URL (details hidden)', out)
+        self.assertIn('service "web" depends on undefined service "api_old"', out)
+        self.assertNotIn('/root/private', out)
+        self.assertNotIn('postgres://user:pass@host/db', out)
+        self.assertNotIn('SECRET', out)
+
     def test_prepare_upgrades_legacy_volumes_before_compose_config(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
@@ -3084,8 +3113,16 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
             services = {kind: kind + '_previous' for kind in ['api', 'web', 'mcp', 'admin']}
             (directory / 'deploy/github-state.json').write_text(json.dumps({'services': services}))
             overlay = {'services': {name: {'environment': {}, 'networks': {}} for name in services.values()}}
+            overlay['services'][services['api']].update({
+                'mem_limit': '1G',
+                'deploy': {'resources': {'limits': {'memory': '1G'}}},
+            })
             overlay['services'][services['web']]['volumes'] = [
                 {'source': str(directory / 'assets'), 'target': '/app/.output/public/_nuxt'}]
+            overlay['services'][services['web']]['depends_on'] = {
+                services['api']: {'condition': 'service_healthy'},
+                'web-cache': {'condition': 'service_healthy'},
+            }
             overlay['services'][services['admin']]['volumes'] = [
                 {'source': str(directory / 'admin.caddy'), 'target': '/etc/caddy/Caddyfile'},
                 {'source': str(directory / 'admin'), 'target': '/srv/admin'},
@@ -3107,6 +3144,13 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
                                     'target': '/app/.output/public/_nuxt'}])
             admin = candidate[obj.services['admin']]['volumes']
             self.assertIn({'type': 'volume', 'source': 'admin-state', 'target': '/srv/state'}, admin)
+            api = candidate[obj.services['api']]
+            self.assertEqual(api['mem_limit'], '768M')
+            self.assertEqual(api['deploy']['resources']['limits']['memory'], '768M')
+            self.assertEqual(candidate[obj.services['web']]['depends_on'], {
+                obj.services['api']: {'condition': 'service_healthy'},
+                'web-cache': {'condition': 'service_healthy'},
+            })
 
     def test_prepare_updates_existing_image_cache_memory_limits(self):
         with tempfile.TemporaryDirectory() as root:

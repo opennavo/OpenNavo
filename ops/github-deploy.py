@@ -869,6 +869,49 @@ def compose_volume_entry(entry):
     return entry
 
 
+def set_memory_limit(service, memory):
+    """Set the deploy limit and the legacy mem_limit spelling to one value.
+
+    A host overlay or base Compose file provisioned before deploy.resources may still carry
+    mem_limit; Compose aborts when the two spellings disagree.
+    """
+    service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = memory
+    service['mem_limit'] = memory
+
+
+def application_dependency(name, services):
+    """Point a release-suffixed application dependency at this release's service.
+
+    Overlays copied across releases can depend on a service name that the next prepare prunes.
+    Base service names (api, web, mcp, public-mcp, admin) have no underscore and are left alone.
+    """
+    match = re.match(r'^(api|web|mcp|public-mcp|admin)_', str(name))
+    return services.get(match.group(1), name) if match else name
+
+
+def compose_config_diagnostics(text):
+    """Return Compose config failures without environment values or host paths.
+
+    Compose diagnostics can echo expanded environment values. Keep only lines naming services
+    and fields, and drop interpolation detail after the variable path.
+    """
+    kept = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith('error while interpolating '):
+            line = line.split(': ', 1)[0] + ' (details hidden)'
+        elif line.startswith('validating '):
+            match = re.match(r'validating \S+: (.*)', line)
+            line = 'validating overlay: ' + (match.group(1) if match else 'schema error')
+        elif line.startswith('service "') or line.startswith('no such service') or \
+                line.startswith('invalid compose project') or "can't set distinct values" in line:
+            line = line[:300]
+        else:
+            continue
+        kept.append(line)
+    return '\n'.join(kept[:10])
+
+
 def web_assets_route(alias):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', alias):
         raise ValueError('invalid web-assets proxy alias')
@@ -1080,11 +1123,25 @@ class Deployment:
 
     def compose(self, *args, candidate=True):
         directory = self.directory if candidate else self.root
-        result = command(['docker', 'compose', '--project-directory', str(self.root), '-p', self.config['project'],
-                          '--env-file', str(self.root / '.env'), '--env-file', str(directory / ('release.env' if candidate else 'current-release.env')),
-                          '-f', str(self.root / self.config['compose_file']),
-                          '-f', str(self.directory / 'rolling.compose.json' if candidate else self.rolling),
-                          '--profile', 'ops', '--profile', 'automation', *args])
+        argv = ['docker', 'compose', '--project-directory', str(self.root), '-p', self.config['project'],
+                '--env-file', str(self.root / '.env'), '--env-file', str(directory / ('release.env' if candidate else 'current-release.env')),
+                '-f', str(self.root / self.config['compose_file']),
+                '-f', str(self.directory / 'rolling.compose.json' if candidate else self.rolling),
+                '--profile', 'ops', '--profile', 'automation', *args]
+        try:
+            result = command(argv)
+        except RuntimeError:
+            if args and args[0] == 'config':
+                # Compose hides its stderr because it may contain expanded credentials. Rerun once
+                # and report only the service/field diagnostics after dropping values and paths.
+                try:
+                    failed = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+                    details = compose_config_diagnostics(failed.stderr.decode(errors='replace'))
+                except (OSError, subprocess.SubprocessError):
+                    details = ''
+                print('Compose config diagnostics:' + (('\n' + details) if details else ' (no safe detail)'),
+                      flush=True)
+            raise
         if args and args[0] == 'up':
             services = self.services if candidate else self.state['services']
             public_mcp = services.get('public-mcp')
@@ -1325,6 +1382,7 @@ class Deployment:
                     'networks': {'proxy': {'aliases': ['public-mcp-proxy'],
                                            'ipv4_address': candidate_public_mcp_ip}},
                     'deploy': {'resources': {'limits': {'memory': '160M'}}},
+                    'mem_limit': '160M',
                     'depends_on': {'api': {'condition': 'service_healthy'}},
                 }
             else:
@@ -1363,13 +1421,13 @@ class Deployment:
                     'interval': '30s', 'timeout': '3s', 'retries': 3,
                     'start_period': '60s', 'start_interval': '2s'}
             elif kind == 'api':
-                service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '768M'
+                set_memory_limit(service, '768M')
                 api_env = service.setdefault('environment', {})
                 api_env['GOMEMLIMIT'] = '600MiB'
                 if api_env.get('DB_MAX_OPEN_CONNS') in (None, '30', '${DB_MAX_OPEN_CONNS:-30}'):
                     api_env['DB_MAX_OPEN_CONNS'] = '${DB_MAX_OPEN_CONNS:-20}'
             elif kind == 'mcp':
-                service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '320M'
+                set_memory_limit(service, '320M')
                 service['healthcheck'] = {
                     'test': ['CMD', 'wget', '-q', '-T', '2', '-O', '/dev/null', 'http://127.0.0.1:8790/healthz'],
                     'interval': '30s', 'timeout': '3s', 'retries': 3,
@@ -1378,7 +1436,7 @@ class Deployment:
                 service.setdefault('entrypoint', ['opennavo-public-mcp'])
                 proxy = service.setdefault('networks', {}).setdefault('proxy', {})
                 proxy['ipv4_address'] = candidate_public_mcp_ip
-                service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '160M'
+                set_memory_limit(service, '160M')
                 # Compose --wait uses this liveness endpoint to reject a bad candidate before
                 # Caddy is switched. Keep it explicit for overlays from before public-MCP existed.
                 service['healthcheck'] = {
@@ -1449,7 +1507,7 @@ class Deployment:
         routes = re.sub(r'X-OpenNavo-Release "[^"]+"', f'X-OpenNavo-Release "{self.payload["sha"][:12]}"', routes)
         worker_service = overlay['services'].setdefault('worker', {})
         worker_service['image'] = self.payload['images']['server']
-        worker_service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '896M'
+        set_memory_limit(worker_service, '896M')
         # The cache notifier must follow the new web service when the previous release retires.
         worker_env = worker_service.setdefault('environment', {})
         worker_env['GOMEMLIMIT'] = '750MiB'
@@ -1466,7 +1524,7 @@ class Deployment:
             'restart': 'unless-stopped',
             'healthcheck': {'test': ['CMD', 'redis-cli', 'ping'], 'interval': '10s', 'timeout': '3s', 'retries': 3}})
         image_cache['command'] = ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '192mb', '--maxmemory-policy', 'allkeys-lru']
-        image_cache.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['memory'] = '256M'
+        set_memory_limit(image_cache, '256M')
         overlay['services'][self.services['web']].setdefault('environment', {})['NUXT_IMAGE_REDIS_URL'] = 'redis://image-cache:6379/0'
         # Optional pvuv.ai crawler reporting. The token is host configuration, so it is interpolated
         # from the env file at compose time; an unset token leaves the reporting plugin disabled.
@@ -1480,9 +1538,16 @@ class Deployment:
         api_environment['TRUSTED_PROXIES'] = merge_public_mcp_trusted_proxy(
             api_environment.get('TRUSTED_PROXIES'), proxy_ips)
         # Older overlays omit the long-form `type`; current Compose rejects that during `config`.
+        # Their dependencies may also name a previous release that this prepare prunes.
         for service in overlay['services'].values():
             if isinstance(service.get('volumes'), list):
                 service['volumes'] = [compose_volume_entry(entry) for entry in service['volumes']]
+            depends = service.get('depends_on')
+            if isinstance(depends, dict):
+                service['depends_on'] = {application_dependency(name, self.services): value
+                                         for name, value in depends.items()}
+            elif isinstance(depends, list):
+                service['depends_on'] = [application_dependency(name, self.services) for name in depends]
         write_private(self.directory / 'rolling.compose.json', overlay)
         (self.directory / 'release.env').write_text(update_env(self.env.read_text(), {
             'SERVER_IMAGE': self.payload['images']['server'], 'WEB_IMAGE': self.payload['images']['web'],
