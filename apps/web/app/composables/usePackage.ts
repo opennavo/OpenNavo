@@ -6,7 +6,7 @@ import {
   getCachedPackageLookup,
   setCachedPackageKind,
   setCachedPackageMissing
-} from '../../shared/utils/packageLookupCache';
+} from '~~/shared/utils/packageLookupCache';
 import { slimPackage } from '~/utils/packageFacts';
 import { PACKAGE_SUBPAGES, packagePath } from '~/utils/packageView';
 import { withVariantNames } from '~/utils/seoTitles';
