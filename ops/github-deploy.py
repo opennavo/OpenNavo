@@ -1523,6 +1523,10 @@ class Deployment:
         worker_service = overlay['services'].setdefault('worker', {})
         worker_service['image'] = self.payload['images']['server']
         set_memory_limit(worker_service, '896M')
+        # One core at most: periodic catalog syncs must not starve the API and database. Write
+        # both spellings so a host base file with legacy cpus cannot conflict with the limit.
+        worker_service['cpus'] = '1.0'
+        worker_service['deploy']['resources']['limits']['cpus'] = '1.0'
         # The cache notifier must follow the new web service when the previous release retires.
         worker_env = worker_service.setdefault('environment', {})
         worker_env['GOMEMLIMIT'] = '750MiB'

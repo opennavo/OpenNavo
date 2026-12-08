@@ -3168,8 +3168,8 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
             self.assertEqual(api['mem_limit'], '768M')
             self.assertEqual(api['deploy']['resources']['limits']['memory'], '768M')
             worker = candidate['worker']
-            self.assertEqual(worker['cpus'], '0.5')
-            self.assertEqual(worker['deploy']['resources']['limits']['cpus'], '0.5')
+            self.assertEqual(worker['cpus'], '1.0')
+            self.assertEqual(worker['deploy']['resources']['limits']['cpus'], '1.0')
             self.assertEqual(candidate[obj.services['web']]['depends_on'], {
                 obj.services['api']: {'condition': 'service_healthy'},
                 'web-cache': {'condition': 'service_healthy'},
