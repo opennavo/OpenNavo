@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
@@ -13,11 +12,7 @@ type issueFact struct {
 	Evidence facts.Proof `json:"evidence"`
 }
 
-func (s *PublicService) issueFacts(ctx context.Context, id int64, locale string, now time.Time) ([]issueFact, error) {
-	records, err := s.Store.FactRecords(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+func issueFactsFromRecords(records []facts.Record, locale string, now time.Time) []issueFact {
 	localized, fallback := []issueFact{}, []issueFact{}
 	for _, r := range records {
 		if r.Kind != "issue" || r.Evidence.At(now).Status != "verified" {
@@ -36,7 +31,7 @@ func (s *PublicService) issueFacts(ctx context.Context, id int64, locale string,
 		}
 	}
 	if len(localized) > 0 {
-		return localized, nil
+		return localized
 	}
-	return fallback, nil
+	return fallback
 }

@@ -8,13 +8,21 @@ export function resourceCache<T>(ttl = CONTENT_TTL) {
   });
   const read = (key: string, fetcher: () => Promise<T>): Promise<T> => {
     let entry = entries.get(key);
-    if (!entry) {
+    if (entry) {
+      // Promote cache access to MRU order.
+      entries.delete(key);
+      entries.set(key, entry);
+    } else {
       entry = { updatedAt: 0 };
       entries.set(key, entry);
       // A page can stay open while browsing many apps; bound session cache size without evicting in-flight requests.
       if (entries.size > 128) {
-        const oldest = [...entries].find(([candidate, value]) => candidate !== key && !value.pending);
-        if (oldest) entries.delete(oldest[0]);
+        for (const [candidate, value] of entries) {
+          if (candidate !== key && !value.pending) {
+            entries.delete(candidate);
+            break;
+          }
+        }
       }
     }
     if (entry.pending) return entry.pending;
@@ -28,6 +36,10 @@ export function resourceCache<T>(ttl = CONTENT_TTL) {
       })
       .finally(() => {
         current.pending = undefined;
+        // Evict failed skeleton entries that never resolved data so they do not consume cache slots.
+        if (current.data === undefined && entries.get(key) === current) {
+          entries.delete(key);
+        }
       });
     return current.pending;
   };

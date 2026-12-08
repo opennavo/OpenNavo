@@ -312,9 +312,12 @@ pub fn apply_appearance(app: &tauri::AppHandle, appearance: crate::model::Appear
 /// thread `set_theme` refreshes each window's cached theme before returning, so `theme()` already reports the new one.
 pub fn sync_main_background(app: &tauri::AppHandle) {
     use tauri::Manager;
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
+    if let Some(window) = app.get_webview_window("main") {
+        sync_main_background_window(&window);
+    }
+}
+
+pub fn sync_main_background_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     let color = match window.theme() {
         Ok(tauri::Theme::Light) => MAIN_BACKGROUND_LIGHT,
         Ok(_) => MAIN_BACKGROUND_DARK,

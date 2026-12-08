@@ -537,42 +537,11 @@ fn network() -> Option<RawNetwork> {
             up: 0,
         });
     };
-    let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
-    let mut len = 0;
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            6,
-            std::ptr::null_mut(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || len > 16 * 1024 * 1024
-    {
-        return None;
-    }
-    let mut buffer = vec![0u8; len];
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            6,
-            buffer.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-        || len > buffer.len()
-    {
-        return None;
-    }
     let cname = std::ffi::CString::new(name.as_str()).ok()?;
     let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
-    let route_counts = super::routes::interface_counters(&buffer[..len], index);
     // macOS 27's route table can zero the high words even in if_data64. The link MIB's
     // IFDATA_GENERAL table retains full counters (verified against netstat on M1 Max).
+    // Query IFMIB_IFDATA first to avoid allocating and copying the full NET_RT_IFLIST2 table every tick.
     let mut data = unsafe { std::mem::zeroed::<libc::ifmibdata>() };
     let mut data_len = std::mem::size_of_val(&data);
     let mut link_mib = [
@@ -596,29 +565,79 @@ fn network() -> Option<RawNetwork> {
         && data_len == std::mem::size_of_val(&data)
         && ctext(&data.ifmd_name) == name)
         .then_some((data.ifmd_data.ifi_ibytes, data.ifmd_data.ifi_obytes));
-    let (down, up) = link_counts.or(route_counts)?;
+    let (down, up) = link_counts.or_else(|| {
+        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+        let mut len = 0;
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                6,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+            || len > 16 * 1024 * 1024
+        {
+            return None;
+        }
+        let mut buffer = vec![0u8; len];
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                6,
+                buffer.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+            || len > buffer.len()
+        {
+            return None;
+        }
+        super::routes::interface_counters(&buffer[..len], index)
+    })?;
     let kind = if name.starts_with("utun") || name.starts_with("ppp") || name.starts_with("ipsec") {
         NetworkKind::Vpn
     } else {
-        let mut result = NetworkKind::Other;
-        if let Some(all) = cf::Owned::new(unsafe { SCNetworkInterfaceCopyAll() }) {
-            for i in 0..unsafe { cf::CFArrayGetCount(all.0) } {
-                let iface = unsafe { cf::CFArrayGetValueAtIndex(all.0, i) };
-                if cf::text(unsafe { SCNetworkInterfaceGetBSDName(iface) }).as_deref()
-                    == Some(&name)
-                {
-                    result = match cf::text(unsafe { SCNetworkInterfaceGetInterfaceType(iface) })
-                        .as_deref()
+        static KIND_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, NetworkKind>>,
+        > = std::sync::OnceLock::new();
+        let cache =
+            KIND_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cached = cache.lock().ok().and_then(|map| map.get(&name).copied());
+        if let Some(kind) = cached {
+            kind
+        } else {
+            let mut result = NetworkKind::Other;
+            if let Some(all) = cf::Owned::new(unsafe { SCNetworkInterfaceCopyAll() }) {
+                for i in 0..unsafe { cf::CFArrayGetCount(all.0) } {
+                    let iface = unsafe { cf::CFArrayGetValueAtIndex(all.0, i) };
+                    if cf::text(unsafe { SCNetworkInterfaceGetBSDName(iface) }).as_deref()
+                        == Some(&name)
                     {
-                        Some("IEEE80211") => NetworkKind::Wifi,
-                        Some("Ethernet") => NetworkKind::Ethernet,
-                        _ => NetworkKind::Other,
-                    };
-                    break;
+                        result =
+                            match cf::text(unsafe { SCNetworkInterfaceGetInterfaceType(iface) })
+                                .as_deref()
+                            {
+                                Some("IEEE80211") => NetworkKind::Wifi,
+                                Some("Ethernet") => NetworkKind::Ethernet,
+                                _ => NetworkKind::Other,
+                            };
+                        break;
+                    }
                 }
             }
+            if let Ok(mut map) = cache.lock() {
+                if map.len() >= 64 {
+                    map.clear();
+                }
+                map.insert(name.clone(), result);
+            }
+            result
         }
-        result
     };
     Some(RawNetwork {
         interface,

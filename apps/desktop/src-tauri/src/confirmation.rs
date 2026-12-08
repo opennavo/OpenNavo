@@ -606,6 +606,18 @@ impl ConfirmationService {
         Ok(receiver)
     }
 
+    /// Read-only check for any active confirmation dialog, unconsumed prompt, or unexpired grant.
+    /// Never mutates `prompt.shown_at`, so `ALLOW_ARM_DELAY` only starts when `mcp-confirm` renders.
+    pub fn has_pending_activity(&self) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        state.active.is_some()
+            || state.prompt.is_some()
+            || state.grants.values().any(|grant| grant.expires_at > now)
+    }
+
     /// Content for the confirmation window. The first read starts the Allow delay.
     pub fn window_view(&self) -> Option<McpConfirmView> {
         let mut state = self.state.lock().ok()?;
@@ -1866,5 +1878,47 @@ mod tests {
         assert!(!ok("https://example.com/"));
         assert!(!ok("file:///etc/passwd"));
         assert!(!ok("https://localhost.evil.com/"));
+    }
+
+    #[test]
+    fn has_pending_activity_does_not_arm_allow_delay_and_tracks_active_grants() {
+        let service = ConfirmationService::default();
+        assert!(!service.has_pending_activity());
+
+        let pending = service.begin(mcp_request()).expect("begin");
+        let id = pending.id;
+        assert!(service.has_pending_activity());
+
+        let _receiver = service.open_prompt(id, view()).expect("prompt");
+        assert!(service.has_pending_activity());
+        assert!(
+            service
+                .state
+                .lock()
+                .unwrap()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .shown_at
+                .is_none(),
+            "has_pending_activity must never prematurely start ALLOW_ARM_DELAY"
+        );
+
+        let shown = service.window_view().expect("view");
+        service
+            .state
+            .lock()
+            .unwrap()
+            .prompt
+            .as_mut()
+            .unwrap()
+            .shown_at = Some(Instant::now() - ALLOW_ARM_DELAY - Duration::from_millis(20));
+        service.answer_window(&shown.id, true).expect("allow");
+        service.release_prompt(id);
+
+        // Active dialog is done, but the 30s confirmation grant is still unexpired.
+        assert!(service.has_pending_activity());
+        service.cancel_active();
+        assert!(!service.has_pending_activity());
     }
 }

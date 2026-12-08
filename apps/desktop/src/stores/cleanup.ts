@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue';
+import { computed, markRaw, ref, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { usePermissionGateStore } from './permissionGate';
 import type {
@@ -163,15 +163,15 @@ export const useCleanupStore = defineStore('cleanup', () => {
 
   const stage = ref<CleanupStage>('idle');
   const requestId = ref<string | null>(null);
-  const progress = ref<CleanupProgress | null>(null);
+  const progress = shallowRef<CleanupProgress | null>(null);
   const report = ref<CleanupReport | null>(null);
-  const pending = ref<CleanupReport | null>(null);
+  const pending = shallowRef<CleanupReport | null>(null);
   /** itemId → checked. */
   const selected = ref<Record<string, boolean>>({});
   /** Expanded category keys, plus `groupKey` values of expanded groups; groups start folded. */
   const expanded = ref<string[]>([]);
-  const summary = ref<CleanupSummary | null>(null);
-  const rules = ref<ProtectRule[]>([]);
+  const summary = shallowRef<CleanupSummary | null>(null);
+  const rules = shallowRef<ProtectRule[]>([]);
   const taskId = ref<string | null>(null);
   const error = ref<IpcError | null>(null);
   /** Shown once after an expired report was replaced. */
@@ -199,19 +199,24 @@ export const useCleanupStore = defineStore('cleanup', () => {
   /** A size that is only a lower bound is never selectable (#116); read-only rows (AI history) never are either. */
   const selectable = (item: CleanupItem) => item.sizeComplete && item.restore !== 'never';
   const isChecked = (item: CleanupItem) => selectable(item) && Boolean(selected.value[item.id]);
+  const entryById = computed(() => new Map(entries.value.map(entry => [entry.item.id, entry])));
+  // Depends ONLY on entries (report), not on selected checkboxes — avoids O(N log N) path sorting on every toggle.
+  const reclaimableBytes = computed(() =>
+    sizeOf(
+      outermostItems(
+        entries.value
+          .filter(entry => entry.category.risk !== 'personal' && selectable(entry.item))
+          .map(entry => entry.item)
+      )
+    )
+  );
   const chosen = computed(() => entries.value.filter(entry => isChecked(entry.item)));
   const totals = computed(() => {
     const items = outermostItems(chosen.value.map(entry => entry.item));
     const bytes = sizeOf(items);
     const nowBytes = sizeOf(items.filter(freesNow));
     return {
-      reclaimable: sizeOf(
-        outermostItems(
-          entries.value
-            .filter(entry => entry.category.risk !== 'personal' && selectable(entry.item))
-            .map(entry => entry.item)
-        )
-      ),
+      reclaimable: reclaimableBytes.value,
       count: chosen.value.length,
       bytes,
       nowBytes,
@@ -240,28 +245,52 @@ export const useCleanupStore = defineStore('cleanup', () => {
 
   const itemsOf = (category: CategoryReport) => category.groups.flatMap(group => group.items);
   function stateOf(items: readonly CleanupItem[]): 'on' | 'ind' | 'off' {
-    const offered = items.filter(selectable);
-    const count = offered.filter(isChecked).length;
-    return count === 0 ? 'off' : count === offered.length ? 'on' : 'ind';
+    let offered = 0;
+    let checkedCount = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]!;
+      if (!selectable(item)) continue;
+      offered += 1;
+      if (selected.value[item.id]) checkedCount += 1;
+    }
+    return checkedCount === 0 ? 'off' : checkedCount === offered ? 'on' : 'ind';
   }
-  const categoryState = (category: CategoryReport) => stateOf(itemsOf(category));
+  const categoryState = (category: CategoryReport): 'on' | 'ind' | 'off' => {
+    let offered = 0;
+    let checkedCount = 0;
+    for (let g = 0; g < category.groups.length; g += 1) {
+      const groupItems = category.groups[g]!.items;
+      for (let i = 0; i < groupItems.length; i += 1) {
+        const item = groupItems[i]!;
+        if (!selectable(item)) continue;
+        offered += 1;
+        if (selected.value[item.id]) checkedCount += 1;
+      }
+    }
+    return checkedCount === 0 ? 'off' : checkedCount === offered ? 'on' : 'ind';
+  };
   const groupState = (group: CleanupGroup) => stateOf(group.items);
   /** Items only partly measured: shown with "at least", never removed. */
   const partial = computed(() => entries.value.filter(entry => !entry.item.sizeComplete));
   const setItem = (id: string, value: boolean) => {
-    const next = { ...selected.value, [id]: value };
+    selected.value[id] = value;
     if (value) {
-      // A `target` and its leaves free the same bytes: checking one clears the other.
-      const item = entries.value.find(entry => entry.item.id === id)?.item;
-      if (item) {
-        for (const other of entries.value) {
-          if (other.item.id !== id && (nestedIn(other.item, item) || nestedIn(item, other.item))) {
-            next[other.item.id] = false;
+      // A `target` and its leaves (or a duplicate checkout and its nested artifacts across categories)
+      // free the same bytes: checking one clears the other.
+      const entry = entryById.value.get(id);
+      const item = entry?.item;
+      if (item && item.kind !== 'command' && item.path) {
+        for (const category of categories.value) {
+          for (const group of category.groups) {
+            for (const other of group.items) {
+              if (other.id !== id && selected.value[other.id] && (nestedIn(other, item) || nestedIn(item, other))) {
+                selected.value[other.id] = false;
+              }
+            }
           }
         }
       }
     }
-    selected.value = next;
   };
   function setItems(items: readonly CleanupItem[], value: boolean) {
     const next = { ...selected.value };
@@ -313,6 +342,13 @@ export const useCleanupStore = defineStore('cleanup', () => {
     try {
       const next = await unwrap(commands.cleanupScan(id, null));
       if (requestId.value !== id) return;
+      for (const category of next.categories) {
+        for (const group of category.groups) {
+          for (let i = 0; i < group.items.length; i += 1) {
+            group.items[i] = markRaw(group.items[i]!);
+          }
+        }
+      }
       pending.value = next;
       // Events updated it while awaiting; read through a getter so narrowing from the reset above does not apply.
       const last = latestProgress();
@@ -479,7 +515,7 @@ export const useCleanupStore = defineStore('cleanup', () => {
       void loadSummary().catch(() => undefined);
     }
   }
-  watch(task, settle, { deep: true });
+  watch(task, settle);
 
   // Granting Full Disk Access during review rescans so containers and Safari show up (§06).
   watch(

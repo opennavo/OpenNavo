@@ -124,6 +124,11 @@ impl Engine {
             icon_cache,
             askpass,
         } = config;
+        let probe_cache = if probe.cacheable() {
+            apps::load_probe_cache(&database)
+        } else {
+            HashMap::new()
+        };
         Arc::new(Self {
             roots,
             database: database.clone(),
@@ -140,9 +145,16 @@ impl Engine {
             plans: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
             rules_cache: Mutex::new(HashMap::new()),
-            probe_cache: Mutex::new(HashMap::new()),
+            probe_cache: Mutex::new(probe_cache),
             keys: Mutex::new(HashMap::new()),
-            sizes: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(
+                database
+                    .meta("bundle_sizes_v1")
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
+            ),
             seen: Mutex::new(apps::Seen::load(&database)),
             catalog: Mutex::new(None),
             installed_rules: Mutex::new(None),

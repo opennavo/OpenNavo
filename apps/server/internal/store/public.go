@@ -292,6 +292,41 @@ func (s *Store) PublicPackage(ctx context.Context, kind, token, locale string) (
 	return rows[0], nil
 }
 
+func (s *Store) PublicPackagesByRef(ctx context.Context, refs []publicapi.PackageRef, locale string) (map[string]PublicPackage, error) {
+	out := make(map[string]PublicPackage, len(refs))
+	if len(refs) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]bool, len(refs))
+	placeholders := make([]string, 0, len(refs))
+	args := make([]any, 0, len(refs)*2)
+	hasLinks := false
+	for _, ref := range refs {
+		key := string(ref.Kind) + ":" + ref.Token
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if ref.Kind == publicapi.PackageKindLink {
+			hasLinks = true
+		}
+		placeholders = append(placeholders, "(?,?)")
+		args = append(args, string(ref.Kind), ref.Token)
+	}
+	queryCtx := ctx
+	if hasLinks {
+		queryCtx = domain.WithLinks(ctx, true)
+	}
+	rows, err := s.publicRows(queryCtx, locale, "(p.kind,p.token) IN ("+strings.Join(placeholders, ",")+") AND p.removed_at IS NULL", "", args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.Kind+":"+row.Token] = row
+	}
+	return out, nil
+}
+
 func (s *Store) PublicPackageID(ctx context.Context, kind, token string) (int64, error) {
 	if kind == "link" {
 		ctx = domain.WithLinks(ctx, true)

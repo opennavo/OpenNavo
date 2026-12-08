@@ -23,18 +23,18 @@ pub async fn monitor_subscribe(
 }
 #[tauri::command]
 #[specta::specta]
-pub fn monitor_unsubscribe(window: WebviewWindow, view: MonitorView) -> Result<(), AppError> {
-    sampler(window.app_handle())?.unsubscribe_instance(
-        window.label(),
-        monitor::window_instance(&window)?,
-        view,
-    )
+pub async fn monitor_unsubscribe(window: WebviewWindow, view: MonitorView) -> Result<(), AppError> {
+    let sampler = sampler(window.app_handle())?;
+    let label = window.label().to_owned();
+    let instance = monitor::window_instance(&window)?;
+    crate::blocking(move || sampler.unsubscribe_instance(&label, instance, view)).await
 }
 /// Shared in-memory one-hour trend, oldest first.
 #[tauri::command]
 #[specta::specta]
-pub fn monitor_trend(app: tauri::AppHandle) -> Result<Vec<MonitorTrendPoint>, AppError> {
-    sampler(&app)?.trend()
+pub async fn monitor_trend(app: tauri::AppHandle) -> Result<Vec<MonitorTrendPoint>, AppError> {
+    let sampler = sampler(&app)?;
+    crate::blocking(move || sampler.trend()).await
 }
 /// Own-user active TCP/UDP sockets and listening ports (libproc, no sudo).
 #[tauri::command]
@@ -79,19 +79,20 @@ pub async fn monitor_open_menu_bar_settings() -> Result<(), AppError> {
 }
 #[tauri::command]
 #[specta::specta]
-pub fn monitor_resident_status(
+pub async fn monitor_resident_status(
     app: tauri::AppHandle,
 ) -> Result<crate::resident::MonitorResidentStatus, AppError> {
-    crate::resident::status(&app)
+    crate::blocking(move || crate::resident::status(&app)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn monitor_resident_register(
+pub async fn monitor_resident_register(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<crate::core::DesktopCore>>,
 ) -> Result<crate::resident::MonitorResidentStatus, AppError> {
-    crate::resident::register(&app, state.inner())
+    let core = state.inner().clone();
+    crate::blocking(move || crate::resident::register(&app, &core)).await
 }
 
 #[tauri::command]

@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, markRaw, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { usePermissionGateStore } from './permissionGate';
 import type {
@@ -12,7 +12,7 @@ import type {
   UpdateChannel,
   UpdatesStatus
 } from '@/ipc/bindings';
-import { commands, packageKey, unwrap } from '@/ipc/client';
+import { commands, events, packageKey, unwrap } from '@/ipc/client';
 import { useMajorConfirmStore } from './majorConfirm';
 import { useTasksStore } from './tasks';
 
@@ -78,7 +78,7 @@ function matches(item: OutdatedItem, target: TaskTarget) {
  * updates_status (Rust schedules checks; the UI does not calculate them).
  */
 export const useUpdatesStore = defineStore('updates', () => {
-  const items = ref<OutdatedItem[]>([]);
+  const items = shallowRef<OutdatedItem[]>([]);
   const loaded = ref(false);
   // Rows whose update, reinstall or uninstall just succeeded, with the task's finish time. Rust drops them from its
   // list right after the task, but that event trails the task's own, so a list read can still carry them for a
@@ -86,7 +86,7 @@ export const useUpdatesStore = defineStore('updates', () => {
   const settled = new Map<string, number>();
   // Pins and unpins that just succeeded: the pinned flag to show until a read or a later check agrees.
   const pins = new Map<string, { pinned: boolean; at: number }>();
-  const status = ref<UpdatesStatus | null>(null);
+  const status = shallowRef<UpdatesStatus | null>(null);
   const requested = ref(false);
   /** Legacy account-preflight failure from the last task, not a live sign-in check. */
   const masSignedOut = ref(false);
@@ -120,15 +120,43 @@ export const useUpdatesStore = defineStore('updates', () => {
         item.expectedTeamMatch !== false
     )
   );
+  const byMasToken = computed(() => {
+    const map = new Map<string, OutdatedItem>();
+    for (const item of items.value) {
+      if (item.source === 'mas' && !map.has(item.token)) map.set(item.token, item);
+    }
+    return map;
+  });
+  const byAppId = computed(() => {
+    const map = new Map<string, OutdatedItem>();
+    for (const item of items.value) {
+      if (item.source !== 'homebrew' && item.appId && !map.has(item.appId)) map.set(item.appId, item);
+    }
+    return map;
+  });
+  const byHomebrewKey = computed(() => {
+    const map = new Map<string, OutdatedItem>();
+    for (const item of items.value) {
+      if (item.source === 'homebrew') {
+        const key = packageKey(item.kind, item.token);
+        if (!map.has(key)) map.set(key, item);
+      }
+    }
+    return map;
+  });
   const find = (kind: Kind, token: string) => byKey.value.get(packageKey(kind, token));
-  const findMas = (adamId: number) =>
-    items.value.find(item => item.source === 'mas' && item.token === String(adamId)) ?? undefined;
+  const findMas = (adamId: number) => byMasToken.value.get(String(adamId));
   /** The row a task target updates (the tray sends targets, not rows). */
-  const rowFor = (target: TaskTarget) => items.value.find(item => matches(item, target));
+  const rowFor = (target: TaskTarget) => {
+    if (target.kind === 'mas') return byMasToken.value.get(target.token);
+    if (target.kind === 'app') return byAppId.value.get(target.token);
+    return byHomebrewKey.value.get(packageKey(target.kind, target.token));
+  };
 
   let statusRead = 0;
   let listRead = 0;
   let pendingChecks = 0;
+  let inFlightLoad: Promise<void> | null = null;
   async function readStatus() {
     const read = ++statusRead;
     const next = await unwrap(commands.updatesStatus());
@@ -194,18 +222,34 @@ export const useUpdatesStore = defineStore('updates', () => {
       .filter(item => !settled.has(rowKey(item)))
       .map(item => {
         const pin = item.source === 'homebrew' ? pins.get(packageKey(item.kind, item.token)) : undefined;
-        return pin ? { ...item, pinned: pin.pinned } : item;
+        return markRaw(pin ? { ...item, pinned: pin.pinned } : item);
       });
     loaded.value = true;
   }
 
   async function load() {
     const read = ++listRead;
-    // Status first: a list read after it is at least as new as the check the status reports.
-    const snapshot = await readStatus().catch(() => undefined);
-    if (read !== listRead) return;
-    const list = await unwrap(commands.updatesList());
-    if (read === listRead) accept(list, snapshot?.checkedAt ?? null);
+    const run = (async () => {
+      // Status first: a list read after it is at least as new as the check the status reports.
+      const snapshot = await readStatus().catch(() => undefined);
+      if (read !== listRead) return;
+      const list = await unwrap(commands.updatesList());
+      if (read === listRead) accept(list, snapshot?.checkedAt ?? null);
+    })();
+    inFlightLoad = run;
+    try {
+      await run;
+    } finally {
+      if (inFlightLoad === run) inFlightLoad = null;
+    }
+  }
+
+  async function ensureLoaded() {
+    if (loaded.value) return;
+    if (inFlightLoad) await inFlightLoad;
+    while (!loaded.value) {
+      await (inFlightLoad ?? load());
+    }
   }
 
   /** Check every source enabled in Settings; whether Homebrew runs brew update first is a setting Rust reads. */
@@ -307,6 +351,73 @@ export const useUpdatesStore = defineStore('updates', () => {
     if (read === rollbackRead) rollbackable.value = new Set(found);
   }
 
+  /**
+   * Handle routed targets requested by the tray (`updates:requested`). Ensures the updates store has loaded first so
+   * non-Homebrew app updates (`kind === 'app' | 'mas'`) resolve to their source rows rather than falling through to
+   * Homebrew with `source = null`.
+   */
+  async function requestTargets(targets: readonly TaskTarget[]): Promise<void> {
+    if (!targets.length) return;
+    await ensureLoaded();
+    const rows = targets.flatMap(target => rowFor(target) ?? []);
+    const rest = targets.filter(target => !rowFor(target) && (target.kind === 'cask' || target.kind === 'formula'));
+    const tasks = useTasksStore();
+    await Promise.all([
+      rows.length ? upgrade(rows) : [],
+      rest.length ? tasks.enqueueMany('upgrade', rest, 'manual', { greedy: true }) : []
+    ]);
+  }
+
+  let requestedRefs = 0;
+  let stopRequested: (() => void) | null = null;
+  let requestedListenPromise: Promise<void> | null = null;
+  const requestErrorHandlers = new Set<(error: unknown) => void>();
+
+  async function listenRequested(onError?: (error: unknown) => void): Promise<() => void> {
+    // Auxiliary bare windows (tray, monitor popover, alerts, guide, mcp-confirm) never handle main-window update requests.
+    if (typeof document !== 'undefined' && document.documentElement.dataset.opennavoWindow) {
+      return () => {};
+    }
+    requestedRefs += 1;
+    if (onError) requestErrorHandlers.add(onError);
+    let active = true;
+    const release = () => {
+      if (!active) return;
+      active = false;
+      if (onError) requestErrorHandlers.delete(onError);
+      requestedRefs = Math.max(0, requestedRefs - 1);
+      if (requestedRefs === 0 && stopRequested) {
+        stopRequested();
+        stopRequested = null;
+      }
+    };
+    try {
+      if (!stopRequested && !requestedListenPromise) {
+        requestedListenPromise = events.updatesRequested
+          .listen(event => {
+            void requestTargets(event.payload).catch(error => {
+              const latestHandler = [...requestErrorHandlers].at(-1);
+              latestHandler?.(error);
+            });
+          })
+          .then(unlisten => {
+            requestedListenPromise = null;
+            if (requestedRefs > 0) stopRequested = unlisten;
+            else unlisten();
+          })
+          .catch(error => {
+            requestedListenPromise = null;
+            throw error;
+          });
+      }
+      if (requestedListenPromise) await requestedListenPromise;
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return release;
+  }
+
   /** Queue a rollback; Rust asks a running app to quit normally first and skips the version rolled back from. */
   async function rollback(task: Task): Promise<string | null> {
     if (!(await usePermissionGateStore().require({ feature: 'updates', targets: task.target ? [task.target] : [] })))
@@ -332,9 +443,12 @@ export const useUpdatesStore = defineStore('updates', () => {
     findMas,
     rowFor,
     load,
+    ensureLoaded,
     loadStatus,
     check,
     upgrade,
+    requestTargets,
+    listenRequested,
     ignoreApp,
     skip,
     setChannel,

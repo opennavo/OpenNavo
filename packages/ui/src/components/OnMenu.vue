@@ -24,6 +24,8 @@ export interface OnMenuItem {
 
 export interface OnMenuProps {
   items: readonly OnMenuItem[];
+  /** Lazy items factory evaluated only while the menu is open (avoids per-row menu construction in large tables). */
+  getItems?: () => readonly OnMenuItem[];
   /** Accessible trigger/menu name, default More actions. */
   label?: string;
   /** Trigger icon, default ellipsis. */
@@ -56,15 +58,22 @@ const root = ref<HTMLElement>();
 const menu = ref<HTMLElement>();
 const position = ref<Record<string, string>>({});
 
+const EMPTY_ITEMS: readonly OnMenuItem[] = [];
+const PASSIVE = { passive: true } as const;
+const CAPTURE_PASSIVE = { capture: true, passive: true } as const;
+
 const label = computed(() => props.label ?? messages.value.menu.more);
+const resolvedItems = computed<readonly OnMenuItem[]>(() => {
+  if (!open.value) return EMPTY_ITEMS;
+  return props.getItems ? props.getItems() : props.items;
+});
 
 const trigger = () => root.value?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null;
 const enabledItems = () =>
   Array.from(menu.value?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([disabled])') ?? []);
 
 // Teleport menu to body and position by trigger to avoid card overflow clipping; open upward if space below is insufficient.
-function place() {
-  const anchor = trigger()?.getBoundingClientRect();
+function place(anchor: DOMRect | undefined = trigger()?.getBoundingClientRect()) {
   if (!anchor) return;
   const height = menu.value?.offsetHeight ?? 0;
   const style: Record<string, string> = {};
@@ -77,7 +86,8 @@ function place() {
 
 // Hover focuses the item to match keyboard selection.
 function focusItem(event: MouseEvent) {
-  (event.currentTarget as HTMLElement).focus();
+  const target = event.currentTarget as HTMLElement | null;
+  if (target && document.activeElement !== target) target.focus();
 }
 
 function onOutside(event: Event) {
@@ -87,15 +97,41 @@ function onOutside(event: Event) {
   close(false);
 }
 
+let scrollFrame = 0;
+let scrollBurst = false;
+let scrollTrailing = false;
+let resizeFrame = 0;
+
+function cancelRepositionFrames() {
+  if (scrollFrame !== 0 && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollFrame);
+    scrollFrame = 0;
+  }
+  if (resizeFrame !== 0 && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = 0;
+  }
+  scrollBurst = false;
+  scrollTrailing = false;
+}
+
 function onResize() {
-  close(false);
+  if (resizeFrame !== 0) return;
+  if (typeof requestAnimationFrame === 'function') {
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = 0;
+      close(false);
+    });
+  } else {
+    close(false);
+  }
 }
 
 // A fixed menu stays on the trigger while that trigger scrolls inside a panel (the mobile
 // nav). The scroll that reveals an obscured trigger is delivered after the click, so
 // closing on every scroll dismisses the menu before it can be seen. Leave the viewport
 // and the menu would detach, so that still closes.
-function onScroll() {
+function syncScroll() {
   const anchor = trigger()?.getBoundingClientRect();
   if (!anchor || anchor.width === 0 || anchor.height === 0) {
     close(false);
@@ -105,14 +141,41 @@ function onScroll() {
     close(false);
     return;
   }
-  place();
+  place(anchor);
+}
+
+function onScroll() {
+  if (!scrollBurst) {
+    scrollBurst = true;
+    syncScroll();
+    queueMicrotask(() => {
+      scrollBurst = false;
+    });
+    if (open.value && scrollFrame === 0 && typeof requestAnimationFrame === 'function') {
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
+        if (scrollTrailing && open.value) {
+          scrollTrailing = false;
+          syncScroll();
+        }
+      });
+    }
+  } else {
+    scrollTrailing = true;
+  }
 }
 
 function listen(active: boolean) {
-  const method = active ? 'addEventListener' : 'removeEventListener';
-  document[method]('pointerdown', onOutside, true);
-  window[method]('resize', onResize);
-  window[method]('scroll', onScroll, true);
+  if (active) {
+    document.addEventListener('pointerdown', onOutside, CAPTURE_PASSIVE);
+    window.addEventListener('resize', onResize, PASSIVE);
+    window.addEventListener('scroll', onScroll, CAPTURE_PASSIVE);
+  } else {
+    cancelRepositionFrames();
+    document.removeEventListener('pointerdown', onOutside, true);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('scroll', onScroll, true);
+  }
 }
 
 async function show(focus: 'first' | 'last') {
@@ -162,7 +225,11 @@ const triggerAttrs = computed(() => ({
 function onMenuKeydown(event: KeyboardEvent) {
   const items = enabledItems();
   const index = items.indexOf(document.activeElement as HTMLElement);
-  const focusAt = (next: number) => items[(next + items.length) % items.length]?.focus();
+  const focusAt = (next: number) => {
+    if (!items.length) return;
+    const target = items[(next + items.length) % items.length];
+    if (target && document.activeElement !== target) target.focus();
+  };
   switch (event.key) {
     case 'ArrowDown':
       event.preventDefault();
@@ -220,7 +287,7 @@ onBeforeUnmount(() => {
         :style="position"
         @keydown="onMenuKeydown"
       >
-        <template v-for="(item, index) in items" :key="item.key">
+        <template v-for="(item, index) in resolvedItems" :key="item.key">
           <div v-if="item.separator && index > 0" role="separator" class="mx-4px my-4px h-1px bg-line-subtle"></div>
           <button
             type="button"

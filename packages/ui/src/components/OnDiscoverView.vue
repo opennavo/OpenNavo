@@ -111,7 +111,9 @@ const appGrid = computed(() => [
   { 'on-discover-fixed': Boolean(props.fixedCount) }
 ]);
 const root = ref<HTMLElement>();
-const contentWidth = ref(0);
+const initialContentWidth = () =>
+  typeof window !== 'undefined' && window.innerWidth > 0 ? Math.max(320, window.innerWidth - 520) : 0;
+const contentWidth = ref(initialContentWidth());
 const popularLimit = computed(() => {
   if (!props.popularRows) return 6;
   const columns = Math.max(1, Math.floor((contentWidth.value + 12) / (220 + 12)));

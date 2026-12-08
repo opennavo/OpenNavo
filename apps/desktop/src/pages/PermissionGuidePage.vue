@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import { cachedFileSrc } from '@/stores/localApps';
 import { OnIcon } from '@opennavo/ui';
 import type { PermissionGuideInfo } from '@/ipc/bindings';
 import { commands, unwrap } from '@/ipc/client';
@@ -24,7 +24,7 @@ const frame = ref<HTMLElement | null>(null);
 
 const draggable = computed(() => info.value?.draggable ?? false);
 const owner = computed(() => info.value?.ownerName ?? 'OpenNavo');
-const icon = computed(() => (info.value?.ownerIcon && isTauri() ? convertFileSrc(info.value.ownerIcon) : appIcon));
+const icon = computed(() => cachedFileSrc(info.value?.ownerIcon) ?? appIcon);
 
 const pane = computed<GuidePane>(() =>
   route.params.pane === 'app_management' ? 'app_management' : 'full_disk_access'

@@ -4,9 +4,16 @@ import { useI18n } from 'vue-i18n';
 import { OnAppIcon, OnChip, OnSegmented } from '@opennavo/ui';
 import type { MonitorTrendPoint, TrendProcessSummary } from '@/ipc/bindings';
 import { useMonitorStore } from '@/stores/monitor';
-import { drawCanvasSpark, setupHiDpiCanvas, traceMonotoneCurve } from './canvasChart';
+import { drawCanvasSpark, prepareMonotoneCurve, replayMonotoneCurve, setupHiDpiCanvas } from './canvasChart';
 import { NONE, useMonitorFormat } from './meta';
-import { heatClass, heatTier, hexAlpha, METRIC_COLOR_VARS, resolveCssColor } from './monitorTheme';
+import {
+  heatClass,
+  heatTier,
+  hexAlpha,
+  METRIC_COLOR_VARS,
+  resolveCssColor,
+  subscribeMonitorTheme
+} from './monitorTheme';
 
 export type HistoryRange = '5m' | '15m' | '1h';
 export type HistoryMode = 'moment' | 'range';
@@ -41,28 +48,73 @@ const SLOT_MS = 5_000;
 const RANGE_SLOTS: Record<HistoryRange, number> = { '5m': 60, '15m': 180, '1h': 720 };
 const RANGE_WINDOW_MS = 30_000;
 
-let themeObserver: MutationObserver | null = null;
-let themeMedia: MediaQueryList | null = null;
-const onThemeChange = () => requestAnimationFrame(drawAll);
+let resizeObserver: ResizeObserver | null = null;
+let unsubscribeTheme: (() => void) | null = null;
+let drawRafId: number | null = null;
+let mainW = 0;
+let mainH = 0;
+let minimapW = 0;
+let minimapH = 0;
+let stageW = 0;
+let stageLeft = 0;
+let hasStageRect = false;
+
+function scheduleDraw() {
+  if (drawRafId != null) return;
+  if (typeof requestAnimationFrame === 'undefined') {
+    drawAll();
+    return;
+  }
+  drawRafId = requestAnimationFrame(() => {
+    drawRafId = null;
+    drawAll();
+  });
+}
+
+function refreshStageRect() {
+  const stage = stageRef.value;
+  if (!stage) return;
+  const r = stage.getBoundingClientRect();
+  stageW = r.width;
+  stageLeft = r.left;
+  hasStageRect = r.width > 0;
+}
 
 onMounted(() => {
   void store.loadTrend().catch(() => undefined);
   window.addEventListener('mouseup', onMouseUp);
-  window.addEventListener('resize', drawAll);
-  if (typeof MutationObserver !== 'undefined') {
-    themeObserver = new MutationObserver(onThemeChange);
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-  }
-  if (typeof window.matchMedia === 'function') {
-    themeMedia = window.matchMedia('(prefers-color-scheme: light)');
-    themeMedia.addEventListener?.('change', onThemeChange);
+  unsubscribeTheme = subscribeMonitorTheme(scheduleDraw);
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target === mainCanvasRef.value) {
+          mainW = entry.contentRect.width;
+          mainH = entry.contentRect.height;
+        } else if (entry.target === minimapCanvasRef.value) {
+          minimapW = entry.contentRect.width;
+          minimapH = entry.contentRect.height;
+        } else if (entry.target === stageRef.value) {
+          stageW = entry.contentRect.width;
+          hasStageRect = false;
+        }
+      }
+      scheduleDraw();
+    });
+    if (mainCanvasRef.value) resizeObserver.observe(mainCanvasRef.value);
+    if (minimapCanvasRef.value) resizeObserver.observe(minimapCanvasRef.value);
+    if (stageRef.value) resizeObserver.observe(stageRef.value);
   }
 });
 onBeforeUnmount(() => {
+  if (drawRafId != null) {
+    cancelAnimationFrame(drawRafId);
+    drawRafId = null;
+  }
   window.removeEventListener('mouseup', onMouseUp);
-  window.removeEventListener('resize', drawAll);
-  themeObserver?.disconnect();
-  themeMedia?.removeEventListener?.('change', onThemeChange);
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  unsubscribeTheme?.();
+  unsubscribeTheme = null;
 });
 
 const allPoints = computed<MonitorTrendPoint[]>(() => store.trend ?? []);
@@ -125,7 +177,7 @@ watch(
       const idx = slots.length - 1 - Math.round((endAt.value - pinnedAt.value) / SLOT_MS);
       cursorIndex.value = Math.max(0, Math.min(slots.length - 1, idx));
     }
-    requestAnimationFrame(drawAll);
+    scheduleDraw();
   },
   { immediate: true }
 );
@@ -349,7 +401,7 @@ function drawAll() {
   const meta = activeMeta.value;
   const canvas = mainCanvasRef.value;
   if (!canvas || !meta || !slots.length) return;
-  const box = setupHiDpiCanvas(canvas);
+  const box = setupHiDpiCanvas(canvas, mainW || undefined, mainH || undefined);
   if (!box) return;
   const { ctx, w, h } = box;
   ctx.clearRect(0, 0, w, h);
@@ -365,7 +417,14 @@ function drawAll() {
   const cw = Math.max(1, w - PAD_L - PAD_R);
   const ch = Math.max(1, h - PAD_T - PAD_B);
   const values = slots.map(p => (p ? meta.pick(p) : null));
-  const maxVal = meta.fixedMax ?? Math.max(1, ...values.map(v => v ?? 0)) * 1.15;
+  let peakVal = 1;
+  if (meta.fixedMax == null) {
+    for (let i = 0; i < values.length; i += 1) {
+      const v = values[i];
+      if (v != null && v > peakVal) peakVal = v;
+    }
+  }
+  const maxVal = meta.fixedMax ?? peakVal * 1.15;
   const fanCeiling = maxFanAxis.value;
 
   // Grid + Left/Right Y Axis Labels
@@ -413,9 +472,10 @@ function drawAll() {
   const primaryRuns = splitRuns(coords, 1);
   for (const run of primaryRuns) {
     if (run.length >= 2) {
+      const segments = prepareMonotoneCurve(run);
       ctx.save();
       ctx.beginPath();
-      traceMonotoneCurve(ctx, run);
+      replayMonotoneCurve(ctx, run, segments);
       ctx.lineTo(run[run.length - 1]!.x, PAD_T + ch);
       ctx.lineTo(run[0]!.x, PAD_T + ch);
       ctx.closePath();
@@ -428,7 +488,7 @@ function drawAll() {
 
       ctx.save();
       ctx.beginPath();
-      traceMonotoneCurve(ctx, run);
+      replayMonotoneCurve(ctx, run, segments);
       ctx.strokeStyle = pColor;
       ctx.lineWidth = 1.8;
       ctx.stroke();
@@ -460,9 +520,10 @@ function drawAll() {
     });
     for (const run of splitRuns(oCoords, 1)) {
       if (run.length >= 2) {
+        const segments = prepareMonotoneCurve(run);
         ctx.save();
         ctx.beginPath();
-        traceMonotoneCurve(ctx, run);
+        replayMonotoneCurve(ctx, run, segments);
         ctx.strokeStyle = oColor;
         ctx.lineWidth = 1.45;
         ctx.stroke();
@@ -532,39 +593,39 @@ function drawAll() {
       padT: 2,
       padB: 2,
       phase: 0,
-      maxBridgedGap: 1
+      maxBridgedGap: 1,
+      width: minimapW || undefined,
+      height: minimapH || undefined
     });
   }
 }
 
 watch([metric, overlay, range, cursorIndex, () => props.mode], () => {
-  requestAnimationFrame(drawAll);
+  scheduleDraw();
 });
 
-function indexFromClientX(clientX: number): number {
-  const stage = stageRef.value;
+function measureStageForPointer(clientX: number): { idx: number; rawX: number; width: number } {
   const n = windowSlots.value.length;
-  if (!stage || n <= 1) return 0;
-  const r = stage.getBoundingClientRect();
-  const x = clientX - r.left;
-  const ratio = Math.max(0, Math.min(1, (x - PAD_L) / Math.max(1, r.width - PAD_L - PAD_R)));
-  return Math.round(ratio * (n - 1));
+  if (!hasStageRect) refreshStageRect();
+  const width = stageW;
+  const rawX = clientX - stageLeft;
+  if (!stageRef.value || n <= 1) return { idx: 0, rawX, width };
+  const ratio = Math.max(0, Math.min(1, (rawX - PAD_L) / Math.max(1, width - PAD_L - PAD_R)));
+  return { idx: Math.round(ratio * (n - 1)), rawX, width };
 }
 
 function onStageMouseDown(event: MouseEvent) {
+  refreshStageRect();
   dragging.value = true;
-  setCursor(indexFromClientX(event.clientX));
+  setCursor(measureStageForPointer(event.clientX).idx);
 }
 
 function onStageMouseMove(event: MouseEvent) {
-  const idx = indexFromClientX(event.clientX);
+  const { idx, rawX, width } = measureStageForPointer(event.clientX);
   if (dragging.value) setCursor(idx);
   const pt = windowSlots.value[idx];
-  const stage = stageRef.value;
-  if (pt && stage) {
-    const r = stage.getBoundingClientRect();
-    const rawX = event.clientX - r.left;
-    const x = rawX + 180 > r.width ? Math.max(10, rawX - 172) : Math.max(10, rawX + 12);
+  if (pt && stageRef.value) {
+    const x = rawX + 180 > width ? Math.max(10, rawX - 172) : Math.max(10, rawX + 12);
     hoverInfo.value = { x, pt };
   } else {
     hoverInfo.value = null;
@@ -669,6 +730,7 @@ function onMinimapClick(event: MouseEvent) {
       <div
         ref="stageRef"
         class="relative h-200px cursor-crosshair overflow-hidden rounded-default border border-solid border-line-subtle bg-surface-inset"
+        @mouseenter="refreshStageRect"
         @mousedown="onStageMouseDown"
         @mousemove="onStageMouseMove"
         @mouseleave="hoverInfo = null"

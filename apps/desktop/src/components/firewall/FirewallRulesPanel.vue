@@ -44,26 +44,33 @@ const filters = computed(() =>
   }))
 );
 
+const collator = computed(() => new Intl.Collator(appLocale.value));
+const trimmedQuery = computed(() => query.value.trim().toLowerCase());
+
 const matches = (rule: FirewallRule) => {
   if (filter.value === 'allow' || filter.value === 'block') return rule.action === filter.value;
   if (filter.value === 'user') return rule.source === 'user';
   if (filter.value === 'auto') return rule.source !== 'user';
   return true;
 };
-const search = (rule: FirewallRule) => {
-  const text = query.value.trim().toLowerCase();
+const search = (rule: FirewallRule, text: string) => {
   if (!text) return true;
   const app = rule.app;
-  return [app?.name, app?.teamName, app?.bundleId, app?.path, rule.remote]
-    .filter((value): value is string => Boolean(value))
-    .some(value => value.toLowerCase().includes(text));
+  return Boolean(
+    app?.name.toLowerCase().includes(text) ||
+    app?.teamName?.toLowerCase().includes(text) ||
+    app?.bundleId?.toLowerCase().includes(text) ||
+    app?.path.toLowerCase().includes(text) ||
+    rule.remote?.toLowerCase().includes(text)
+  );
 };
-const groups = computed(() =>
-  groupRules(
-    store.rules.filter(rule => matches(rule) && search(rule)),
-    new Intl.Collator(appLocale.value)
-  )
-);
+const groups = computed(() => {
+  const text = trimmedQuery.value;
+  return groupRules(
+    store.rules.filter(rule => matches(rule) && search(rule, text)),
+    collator.value
+  );
+});
 
 function add() {
   editing.value = null;

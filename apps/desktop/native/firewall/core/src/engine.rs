@@ -105,8 +105,8 @@ enum Remote {
     Exact,
 }
 impl Remote {
-    fn of(rule: &FirewallRule) -> Self {
-        let Some(remote) = rule.remote.as_deref() else {
+    fn of_str(remote: Option<&str>) -> Self {
+        let Some(remote) = remote else {
             return Self::Any;
         };
         if let Some(suffix) = remote.strip_prefix("*.") {
@@ -134,14 +134,312 @@ impl Remote {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredBlocklist {
     pub info: FirewallBlocklist,
-    pub entries: Vec<String>,
+    pub entries: Vec<BlockEntry>,
+}
+
+pub(crate) struct AlwaysRules<'a>(pub(crate) &'a [FirewallRule]);
+impl Serialize for AlwaysRules<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .filter(|rule| rule.until == FirewallRuleUntil::Always),
+        )
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistentStateRef<'a> {
+    pub version: u32,
+    pub settings: &'a FirewallSettings,
+    pub(crate) rules: AlwaysRules<'a>,
+    pub blocklists: &'a [StoredBlocklist],
+    pub baseline: &'a BTreeSet<String>,
+    pub baseline_initialized: bool,
+    pub events: &'a VecDeque<FirewallEvent>,
+    pub day_start: i64,
+    pub blocked_today: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotRef<'a> {
+    pub preparing: bool,
+    pub configuration: &'a Option<String>,
+    pub settings: &'a FirewallSettings,
+    pub rule_count: u64,
+    pub blocked_today: u64,
+    pub alerts: Vec<FirewallAlert>,
+    pub events: &'a VecDeque<FirewallEvent>,
+    pub rules_revision: u64,
+    pub rules_stats_revision: u64,
+    pub settings_revision: u64,
+    pub blocklists_revision: u64,
+}
+
+#[derive(Clone)]
+enum CompiledRemote {
+    Any,
+    ExactIp {
+        ip: u128,
+        bits: u8,
+    },
+    Cidr {
+        masked_net: u128,
+        bits: u8,
+        prefix: u8,
+    },
+    ExactHost(String),
+    WildcardSuffix(String),
+    Invalid,
+}
+impl CompiledRemote {
+    fn compile(remote: Option<&str>) -> (Self, Remote) {
+        let Some(raw) = remote else {
+            return (Self::Any, Remote::Any);
+        };
+        let rank = Remote::of_str(Some(raw));
+        if raw.contains('/') || parse_literal(raw).is_some() {
+            let compiled = match parse_network(raw) {
+                Some((network, prefix)) => {
+                    let (net, bits) = address(network);
+                    if prefix == bits {
+                        Self::ExactIp { ip: net, bits }
+                    } else {
+                        Self::Cidr {
+                            masked_net: masked(net, bits, prefix),
+                            bits,
+                            prefix,
+                        }
+                    }
+                }
+                None => Self::Invalid,
+            };
+            return (compiled, rank);
+        }
+        if let Some(suffix) = raw.strip_prefix("*.") {
+            (Self::WildcardSuffix(suffix.to_owned()), rank)
+        } else {
+            (Self::ExactHost(raw.to_owned()), rank)
+        }
+    }
+    fn matches(&self, flow_ip: Option<(u128, u8)>, flow_host: Option<&str>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::ExactIp { ip, bits } => flow_ip == Some((*ip, *bits)),
+            Self::Cidr {
+                masked_net,
+                bits,
+                prefix,
+            } => flow_ip.is_some_and(|(ip, b)| b == *bits && masked(ip, b, *prefix) == *masked_net),
+            Self::ExactHost(rule) => flow_host == Some(rule.as_str()),
+            Self::WildcardSuffix(suffix) => {
+                flow_host.is_some_and(|host| wildcard_suffix_matches(host, suffix))
+            }
+            Self::Invalid => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct IndexedRule {
+    index: usize,
+    compiled: CompiledRemote,
+    rank: Remote,
+}
+
+fn next_rules_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Wrapper around `Vec<FirewallRule>` that assigns a fresh monotonic structural stamp on creation,
+/// replacement, or mutable dereference (`DerefMut`), while permitting match-statistics updates
+/// (`record_match`) without invalidating `RuleIndex`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TrackedRules {
+    items: Vec<FirewallRule>,
+    #[serde(skip, default = "next_rules_stamp")]
+    stamp: u64,
+}
+impl Default for TrackedRules {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            stamp: next_rules_stamp(),
+        }
+    }
+}
+impl Clone for TrackedRules {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            stamp: next_rules_stamp(),
+        }
+    }
+}
+impl From<Vec<FirewallRule>> for TrackedRules {
+    fn from(items: Vec<FirewallRule>) -> Self {
+        Self {
+            items,
+            stamp: next_rules_stamp(),
+        }
+    }
+}
+impl PartialEq for TrackedRules {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+impl Eq for TrackedRules {}
+impl PartialEq<Vec<FirewallRule>> for TrackedRules {
+    fn eq(&self, other: &Vec<FirewallRule>) -> bool {
+        &self.items == other
+    }
+}
+impl std::ops::Deref for TrackedRules {
+    type Target = Vec<FirewallRule>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+impl std::ops::DerefMut for TrackedRules {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.stamp = next_rules_stamp();
+        &mut self.items
+    }
+}
+impl TrackedRules {
+    fn stamp(&self) -> u64 {
+        self.stamp
+    }
+    /// Appends a rule and returns `(previous_stamp, new_stamp, pre_push_ptr)`.
+    fn push_tracked(&mut self, rule: FirewallRule) -> (u64, u64, usize) {
+        let prev_stamp = self.stamp;
+        let pre_ptr = self.items.as_ptr() as usize;
+        self.items.push(rule);
+        let new_stamp = next_rules_stamp();
+        self.stamp = new_stamp;
+        (prev_stamp, new_stamp, pre_ptr)
+    }
+    /// Updates match counters without changing rule routing fields or invalidating `RuleIndex`.
+    fn record_match(&mut self, index: usize, at: i64) -> (FirewallAction, String) {
+        let rule = &mut self.items[index];
+        rule.last_match_at = Some(at);
+        rule.match_count = rule.match_count.saturating_add(1);
+        (rule.action, rule.id.clone())
+    }
+    /// Retains matching rules, bumping the structural stamp only when at least one rule was removed.
+    pub fn retain_tracked(&mut self, f: impl FnMut(&FirewallRule) -> bool) -> bool {
+        let before = self.items.len();
+        self.items.retain(f);
+        let changed = self.items.len() != before;
+        if changed {
+            self.stamp = next_rules_stamp();
+        }
+        changed
+    }
+}
+
+struct RuleIndex {
+    dirty: bool,
+    stamp: u64,
+    len: usize,
+    ptr: usize,
+    app_specific: HashMap<String, Vec<IndexedRule>>,
+    global_specific: Vec<IndexedRule>,
+    app_any: HashMap<String, Vec<usize>>,
+}
+impl Default for RuleIndex {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            stamp: 0,
+            len: 0,
+            ptr: 0,
+            app_specific: HashMap::new(),
+            global_specific: Vec::new(),
+            app_any: HashMap::new(),
+        }
+    }
+}
+impl RuleIndex {
+    fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+    fn sync(&mut self, rules: &TrackedRules) {
+        if !self.dirty
+            && self.stamp == rules.stamp()
+            && self.len == rules.len()
+            && self.ptr == rules.as_ptr() as usize
+        {
+            return;
+        }
+        self.app_specific.clear();
+        self.global_specific.clear();
+        self.app_any.clear();
+        for (index, rule) in rules.iter().enumerate() {
+            self.insert_one(index, rule);
+        }
+        self.stamp = rules.stamp();
+        self.len = rules.len();
+        self.ptr = rules.as_ptr() as usize;
+        self.dirty = false;
+    }
+    fn on_push(&mut self, prev_stamp: u64, new_stamp: u64, pre_ptr: usize, rules: &TrackedRules) {
+        if self.dirty {
+            return;
+        }
+        if self.stamp == prev_stamp
+            && self.ptr == pre_ptr
+            && self.len + 1 == rules.len()
+            && let Some(rule) = rules.last()
+        {
+            self.insert_one(rules.len() - 1, rule);
+            self.stamp = new_stamp;
+            self.len = rules.len();
+            self.ptr = rules.as_ptr() as usize;
+        } else {
+            self.dirty = true;
+        }
+    }
+    fn insert_one(&mut self, index: usize, rule: &FirewallRule) {
+        let specific = rule.remote.is_some() || rule.port.is_some();
+        match (&rule.app, specific) {
+            (Some(app), true) => {
+                let (compiled, rank) = CompiledRemote::compile(rule.remote.as_deref());
+                self.app_specific
+                    .entry(app.key.clone())
+                    .or_default()
+                    .push(IndexedRule {
+                        index,
+                        compiled,
+                        rank,
+                    });
+            }
+            (None, true) => {
+                let (compiled, rank) = CompiledRemote::compile(rule.remote.as_deref());
+                self.global_specific.push(IndexedRule {
+                    index,
+                    compiled,
+                    rank,
+                });
+            }
+            (Some(app), false) => {
+                self.app_any.entry(app.key.clone()).or_default().push(index);
+            }
+            (None, false) => {}
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Persistent {
     pub version: u32,
     pub settings: FirewallSettings,
-    pub rules: Vec<FirewallRule>,
+    pub rules: TrackedRules,
     pub blocklists: Vec<StoredBlocklist>,
     pub baseline: BTreeSet<String>,
     #[serde(default)]
@@ -155,7 +453,7 @@ impl Default for Persistent {
         Self {
             version: 1,
             settings: FirewallSettings::default(),
-            rules: vec![],
+            rules: TrackedRules::default(),
             blocklists: vec![],
             baseline: BTreeSet::new(),
             baseline_initialized: false,
@@ -213,6 +511,7 @@ pub struct Engine {
     questions: Vec<Question>,
     apps: HashMap<String, FirewallApp>,
     indexes: HashMap<String, BlockIndex>,
+    rule_index: RuleIndex,
     // Until-quit rule ID -> every process (pid, start) that answered with it.
     temporary: HashMap<String, HashSet<(u32, u64)>>,
     heartbeat: Option<u64>,
@@ -272,7 +571,7 @@ impl Engine {
         state.baseline_initialized |= !state.baseline.is_empty();
         for list in &mut state.blocklists {
             if list.entries.len() > MAX_LIST_ENTRIES
-                || list.entries.iter().map(String::len).sum::<usize>() > MAX_LIST_BYTES
+                || list.entries.iter().map(|entry| entry.len()).sum::<usize>() > MAX_LIST_BYTES
             {
                 return Err(FirewallErrorCode::BlocklistTooLarge);
             }
@@ -280,8 +579,10 @@ impl Engine {
             list.entries
                 .retain_mut(|entry| match normalize_remote(entry) {
                     Ok(normalized) => {
-                        changed |= normalized != *entry;
-                        *entry = normalized;
+                        if normalized != entry.as_str() {
+                            changed = true;
+                            *entry = BlockEntry::from(normalized);
+                        }
                         true
                     }
                     Err(_) => {
@@ -307,13 +608,33 @@ impl Engine {
         state.rules.retain(|r| r.until == FirewallRuleUntil::Always);
         state
     }
+    pub fn persistent_ref(&self) -> PersistentStateRef<'_> {
+        PersistentStateRef {
+            version: self.state.version,
+            settings: &self.state.settings,
+            rules: AlwaysRules(&self.state.rules),
+            blocklists: &self.state.blocklists,
+            baseline: &self.state.baseline,
+            baseline_initialized: self.state.baseline_initialized,
+            events: &self.state.events,
+            day_start: self.state.day_start,
+            blocked_today: self.state.blocked_today,
+        }
+    }
     fn rebuild_indexes(&mut self) {
         self.indexes = self
             .state
             .blocklists
             .iter()
-            .map(|list| (list.info.id.clone(), BlockIndex::new(&list.entries)))
+            .map(|list| {
+                (
+                    list.info.id.clone(),
+                    BlockIndex::from_entries(&list.entries),
+                )
+            })
             .collect();
+        self.rule_index.invalidate();
+        self.rule_index.sync(&self.state.rules);
     }
     pub fn connect(&mut self, now: u64) {
         self.now = now;
@@ -413,7 +734,9 @@ impl Engine {
             last_match_at: None,
             match_count: 0,
         };
-        self.state.rules.push(rule.clone());
+        let (prev_stamp, new_stamp, pre_ptr) = self.state.rules.push_tracked(rule.clone());
+        self.rule_index
+            .on_push(prev_stamp, new_stamp, pre_ptr, &self.state.rules);
         self.rules_revision += 1;
         self.reevaluate(at, None);
         Ok(rule)
@@ -440,29 +763,32 @@ impl Engine {
             .min_by_key(|r| r.until != FirewallRuleUntil::Always)
             .map(|r| r.id.clone());
         let temporary = &mut self.temporary;
-        self.state.rules.retain(|r| {
+        if self.state.rules.retain_tracked(|r| {
             let removed = same(r) || Some(r.id.as_str()) == editing;
             if removed {
                 temporary.remove(&r.id);
             }
             !removed
-        });
+        }) {
+            self.rule_index.invalidate();
+        }
         keep
     }
     pub fn delete_rules(&mut self, ids: &[String], at: i64) {
-        self.state.rules.retain(|r| !ids.contains(&r.id));
+        if self.state.rules.retain_tracked(|r| !ids.contains(&r.id)) {
+            self.rule_index.invalidate();
+        }
         self.temporary.retain(|id, _| !ids.contains(id));
         self.rules_revision += 1;
         self.reevaluate(at, None);
     }
     pub fn set_settings(&mut self, settings: FirewallSettings, at: i64) {
-        let count = self.state.rules.len();
-        self.state.rules.retain(|r| match r.source {
+        if self.state.rules.retain_tracked(|r| match r.source {
             FirewallRuleSource::Apple => settings.allow_apple,
             FirewallRuleSource::Installed => settings.allow_installed,
             _ => true,
-        });
-        if self.state.rules.len() != count {
+        }) {
+            self.rule_index.invalidate();
             self.rules_revision += 1;
         }
         self.state.settings = settings;
@@ -516,6 +842,7 @@ impl Engine {
         // A scan still running reports into the wiped baseline under its old ID; ignore it.
         self.baseline_scan = None;
         self.indexes.clear();
+        self.rule_index = RuleIndex::default();
         self.temporary.clear();
         self.apps.clear();
         self.questions.clear();
@@ -561,7 +888,7 @@ impl Engine {
         bytes: &[u8],
         at: i64,
     ) -> Result<FirewallBlocklist, FirewallErrorCode> {
-        let entries = parse_blocklist(bytes)?;
+        let entries = parse_blocklist_shared(bytes)?;
         let info = if let Some(existing) = existing {
             let old = self
                 .state
@@ -607,8 +934,10 @@ impl Engine {
             return Err(FirewallErrorCode::BlocklistLimit);
         }
         self.state.blocklists.retain(|b| b.info.id != info.id);
-        self.indexes
-            .insert(info.id.clone(), BlockIndex::new(&candidate.entries));
+        self.indexes.insert(
+            info.id.clone(),
+            BlockIndex::from_entries(&candidate.entries),
+        );
         self.state.blocklists.push(candidate);
         self.blocklists_revision += 1;
         self.reevaluate(at, None);
@@ -653,38 +982,42 @@ impl Engine {
         self.blocklists_revision += 1;
         self.reevaluate(at, None);
     }
-    fn matching_rule(&self, flow: &Flow, stage: u8) -> Option<usize> {
-        let matches: Vec<_> = self
-            .state
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| {
-                let specific = rule.remote.is_some() || rule.port.is_some();
-                let app_match = rule.app.as_ref().is_some_and(|app| app.key == flow.app.key);
-                let correct = match stage {
-                    1 => app_match && specific,
-                    2 => rule.app.is_none() && specific,
-                    4 => app_match && !specific,
-                    _ => false,
-                };
-                correct
-                    && (flow.app.signer != FirewallSigner::Invalid
-                        || rule.source == FirewallRuleSource::User)
-                    && (rule.until == FirewallRuleUntil::Always
-                        || self.temporary.get(&rule.id).is_some_and(|processes| {
-                            processes.contains(&(flow.pid, flow.process_start))
-                        }))
-                    && rule.port.is_none_or(|port| port == flow.port)
-                    && rule.remote.as_deref().is_none_or(|remote| {
-                        remote_matches(remote, &flow.remote_address, flow.remote_host.as_deref())
-                    })
-            })
-            .map(|(index, rule)| {
-                let block = rule.action == FirewallAction::Block;
-                (index, Remote::of(rule), rule.port.is_some(), block)
-            })
-            .collect();
+    fn rule_eligible(&self, rule: &FirewallRule, flow: &Flow) -> bool {
+        (flow.app.signer != FirewallSigner::Invalid || rule.source == FirewallRuleSource::User)
+            && (rule.until == FirewallRuleUntil::Always
+                || self
+                    .temporary
+                    .get(&rule.id)
+                    .is_some_and(|processes| processes.contains(&(flow.pid, flow.process_start))))
+    }
+    fn matching_specific_rule(
+        &self,
+        candidates: &[IndexedRule],
+        flow: &Flow,
+        flow_ip: Option<(u128, u8)>,
+        flow_host: Option<&str>,
+    ) -> Option<usize> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut matches: Vec<(usize, Remote, bool, bool)> = Vec::new();
+        for entry in candidates {
+            let rule = &self.state.rules[entry.index];
+            if self.rule_eligible(rule, flow)
+                && rule.port.is_none_or(|port| port == flow.port)
+                && entry.compiled.matches(flow_ip, flow_host)
+            {
+                matches.push((
+                    entry.index,
+                    entry.rank,
+                    rule.port.is_some(),
+                    rule.action == FirewallAction::Block,
+                ));
+            }
+        }
+        if matches.len() <= 1 {
+            return matches.first().map(|m| m.0);
+        }
         let suffix = matches
             .iter()
             .filter_map(|m| match m.1 {
@@ -712,16 +1045,28 @@ impl Engine {
             .max_by_key(|m| (m.1.tier(), m.2, m.3))
             .map(|m| m.0)
     }
+    fn matching_any_rule(&self, flow: &Flow) -> Option<usize> {
+        let indices = self.rule_index.app_any.get(&flow.app.key)?;
+        let mut best: Option<(bool, usize)> = None;
+        for &index in indices {
+            let rule = &self.state.rules[index];
+            if self.rule_eligible(rule, flow) {
+                let block = rule.action == FirewallAction::Block;
+                if best.is_none_or(|(best_block, _)| block >= best_block) {
+                    best = Some((block, index));
+                }
+            }
+        }
+        best.map(|(_, index)| index)
+    }
     fn rule_decision(&mut self, index: usize, at: i64) -> Decision {
-        let rule = &mut self.state.rules[index];
-        rule.last_match_at = Some(at);
-        rule.match_count = rule.match_count.saturating_add(1);
+        let (action, rule_id) = self.state.rules.record_match(index, at);
         // Statistics only: clients needn't refetch the rule list for every connection.
         self.rules_stats_revision += 1;
         Decision {
-            action: rule.action,
+            action,
             reason: FirewallVerdictReason::Rule,
-            rule: Some(rule.id.clone()),
+            rule: Some(rule_id),
             blocklist: None,
         }
     }
@@ -729,18 +1074,34 @@ impl Engine {
     /// the mode or a question. A program without identity meets destination policy
     /// only: global destination rules and block lists.
     fn policy(&mut self, flow: &Flow, identified: bool) -> Option<Decision> {
-        for stage in [1, 2] {
-            if (identified || stage == 2)
-                && let Some(index) = self.matching_rule(flow, stage)
-            {
-                return Some(self.rule_decision(index, flow.at));
+        self.rule_index.sync(&self.state.rules);
+        let flow_ip = parse_ip(&flow.remote_address).map(address);
+        let flow_host = flow.remote_host.as_deref().map(|raw| {
+            let trimmed = raw.trim_end_matches('.');
+            if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(trimmed)
             }
+        });
+        let flow_host = flow_host.as_deref();
+        if identified
+            && let Some(candidates) = self.rule_index.app_specific.get(&flow.app.key)
+            && let Some(index) = self.matching_specific_rule(candidates, flow, flow_ip, flow_host)
+        {
+            return Some(self.rule_decision(index, flow.at));
+        }
+        if let Some(index) =
+            self.matching_specific_rule(&self.rule_index.global_specific, flow, flow_ip, flow_host)
+        {
+            return Some(self.rule_decision(index, flow.at));
         }
         for list in &self.state.blocklists {
             if list.info.enabled
-                && self.indexes.get(&list.info.id).is_some_and(|index| {
-                    index.matches(&flow.remote_address, flow.remote_host.as_deref())
-                })
+                && self
+                    .indexes
+                    .get(&list.info.id)
+                    .is_some_and(|index| index.matches_parsed(flow_ip, flow_host))
             {
                 return Some(Decision {
                     action: FirewallAction::Block,
@@ -753,7 +1114,7 @@ impl Engine {
         if !identified {
             return None;
         }
-        if let Some(index) = self.matching_rule(flow, 4) {
+        if let Some(index) = self.matching_any_rule(flow) {
             return Some(self.rule_decision(index, flow.at));
         }
         let automatic = if self.state.settings.allow_apple
@@ -794,7 +1155,9 @@ impl Engine {
             rule: Some(rule.id.clone()),
             blocklist: None,
         };
-        self.state.rules.push(rule);
+        let (prev_stamp, new_stamp, pre_ptr) = self.state.rules.push_tracked(rule);
+        self.rule_index
+            .on_push(prev_stamp, new_stamp, pre_ptr, &self.state.rules);
         self.rules_revision += 1;
         Some(decision)
     }
@@ -1058,6 +1421,7 @@ impl Engine {
                 Some(index) => {
                     // Re-push: the newest answer is the latest rule for tie-breaks.
                     let mut rule = self.state.rules.remove(index);
+                    self.rule_index.invalidate();
                     rule.action = reply.action;
                     rule
                 }
@@ -1080,7 +1444,9 @@ impl Engine {
                 .or_default()
                 .insert((flow.pid, flow.process_start));
             let rule_id = rule.id.clone();
-            self.state.rules.push(rule);
+            let (prev_stamp, new_stamp, pre_ptr) = self.state.rules.push_tracked(rule);
+            self.rule_index
+                .on_push(prev_stamp, new_stamp, pre_ptr, &self.state.rules);
             rule_id
         } else {
             let existing = self.take_target(Some(key), remote.as_deref(), port, None);
@@ -1098,7 +1464,9 @@ impl Engine {
                 match_count: 0,
             };
             let rule_id = rule.id.clone();
-            self.state.rules.push(rule);
+            let (prev_stamp, new_stamp, pre_ptr) = self.state.rules.push_tracked(rule);
+            self.rule_index
+                .on_push(prev_stamp, new_stamp, pre_ptr, &self.state.rules);
             rule_id
         };
         self.rules_revision += 1;
@@ -1202,6 +1570,7 @@ impl Engine {
             .collect();
         if !expired.is_empty() {
             self.state.rules.retain(|r| !expired.contains(&r.id));
+            self.rule_index.invalidate();
             self.temporary.retain(|id, _| !expired.contains(id));
             self.rules_revision += 1;
         }
@@ -1229,6 +1598,21 @@ impl Engine {
             blocked_today: self.state.blocked_today,
             alerts: self.alerts(),
             events: self.state.events.iter().cloned().collect(),
+            rules_revision: self.rules_revision,
+            rules_stats_revision: self.rules_stats_revision,
+            settings_revision: self.settings_revision,
+            blocklists_revision: self.blocklists_revision,
+        }
+    }
+    pub(crate) fn snapshot_ref(&self) -> SnapshotRef<'_> {
+        SnapshotRef {
+            preparing: self.baseline_scan.is_some(),
+            configuration: &self.configuration,
+            settings: &self.state.settings,
+            rule_count: self.state.rules.len() as u64,
+            blocked_today: self.state.blocked_today,
+            alerts: self.alerts(),
+            events: &self.state.events,
             rules_revision: self.rules_revision,
             rules_stats_revision: self.rules_stats_revision,
             settings_revision: self.settings_revision,
@@ -1263,5 +1647,174 @@ mod size_tests {
         assert_eq!(engine.state.blocklists.len(), 1);
         let restored = Engine::restore(engine.persistent()).unwrap();
         assert_eq!(restored.state.blocklists[0].entries, vec!["b.test"]);
+    }
+
+    #[test]
+    fn shared_entries_cidr_masks_and_streaming_ffi_match_owned_serialization() {
+        let mut engine = Engine::default();
+        // Exceed the 64 KiB direct-deserialization threshold for blocklist_load & restore.
+        let mut list_body =
+            String::from("192.0.2.0/24\n198.51.100.9\n2001:db8::/32\n2001:db9::9\n*.sub.test\n");
+        for i in 0..4000 {
+            list_body.push_str(&format!("host-{i:04}.example.test\n"));
+        }
+        let load_req = serde_json::to_vec(&serde_json::json!({
+            "op": "blocklist_load",
+            "source": "https://example.test/large.txt",
+            "name": "Large",
+            "text": list_body,
+            "at": 100
+        }))
+        .unwrap();
+        assert!(load_req.len() > 64 * 1024);
+        let load_resp: serde_json::Value =
+            serde_json::from_slice(&engine.ffi_call_bytes(&load_req).unwrap()).unwrap();
+        assert!(load_resp["error"].is_null());
+        let list_id = load_resp["value"]["id"].as_str().unwrap().to_owned();
+
+        // StoredBlocklist.entries and BlockIndex.hosts share the exact same Arc<str> allocation.
+        let expected_entries = engine.state.blocklists[0].entries.len();
+        {
+            let stored = &engine.state.blocklists[0];
+            let index = engine.indexes.get(&list_id).unwrap();
+            let sample = stored
+                .entries
+                .iter()
+                .find(|e| e.as_str() == "host-0042.example.test")
+                .unwrap();
+            assert_eq!(
+                Some(sample.as_str().as_ptr()),
+                index.host_ptr("host-0042.example.test")
+            );
+
+            // CIDR bitmask probes exact IPv4 (/24, /32) and IPv6 (/32, /128) prefixes only.
+            assert!(index.matches("192.0.2.77", None));
+            assert!(index.matches("198.51.100.9", None));
+            assert!(!index.matches("198.51.100.10", None));
+            assert!(index.matches("2001:db8::abcd", None));
+            assert!(index.matches("2001:db9::9", None));
+            assert!(!index.matches("2001:db9::10", None));
+            assert!(index.matches("203.0.113.1", Some("a.sub.test")));
+        }
+
+        // PersistentStateRef and SnapshotRef serialize identically to owned structs.
+        assert_eq!(
+            serde_json::to_vec(&engine.persistent_ref()).unwrap(),
+            serde_json::to_vec(&engine.persistent()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&engine.snapshot_ref()).unwrap(),
+            serde_json::to_vec(&engine.snapshot()).unwrap()
+        );
+
+        // Direct FFI persist -> restore roundtrip (>64 KiB).
+        let persist_resp: serde_json::Value =
+            serde_json::from_slice(&engine.ffi_call_bytes(br#"{"op":"persist"}"#).unwrap())
+                .unwrap();
+        let restore_bytes = serde_json::to_vec(&serde_json::json!({
+            "state": persist_resp["value"],
+            "op": "restore"
+        }))
+        .unwrap();
+        assert!(restore_bytes.len() > 64 * 1024);
+        let mut restored = Engine::default();
+        let restore_resp: serde_json::Value =
+            serde_json::from_slice(&restored.ffi_call_bytes(&restore_bytes).unwrap()).unwrap();
+        assert!(restore_resp["error"].is_null());
+        assert_eq!(restored.state.blocklists[0].entries.len(), expected_entries);
+    }
+
+    #[test]
+    fn tracked_rules_detect_in_place_mutation_while_keeping_index_warm_on_match_stats() {
+        let mut engine = Engine::default();
+        let saved = engine
+            .save_rule(
+                FirewallRuleInput {
+                    id: None,
+                    app_key: None,
+                    app_path: None,
+                    action: FirewallAction::Block,
+                    remote: Some("example.test".into()),
+                    port: None,
+                },
+                None,
+                1,
+            )
+            .unwrap();
+        let make_flow = |host: &str| Flow {
+            id: "f1".into(),
+            app: FirewallApp {
+                key: "team:T:com.example.app".into(),
+                name: "App".into(),
+                path: "/Applications/App.app/Contents/MacOS/App".into(),
+                bundle_path: Some("/Applications/App.app".into()),
+                bundle_id: Some("com.example.app".into()),
+                signing_id: Some("com.example.app".into()),
+                team_id: Some("T".into()),
+                team_name: None,
+                signer: FirewallSigner::DeveloperId,
+                icon_path: None,
+            },
+            baseline_owner: None,
+            pid: 100,
+            process_start: 1,
+            args: vec![],
+            ancestors: vec![],
+            remote_address: "203.0.113.10".into(),
+            remote_host: Some(host.into()),
+            port: 443,
+            protocol: FirewallProtocol::Tcp,
+            at: 10,
+            monotonic_ms: 10,
+        };
+        assert_eq!(
+            engine.decide(&make_flow("example.test")).unwrap().action,
+            FirewallAction::Block
+        );
+        let stamp_after_match = engine.rule_index.stamp;
+        assert_eq!(stamp_after_match, engine.state.rules.stamp());
+
+        // Saving a distinct rule (no-op retain_tracked + push_tracked), deleting an unknown id,
+        // and updating settings without removing rules must keep RuleIndex clean (dirty == false).
+        let second = engine
+            .save_rule(
+                FirewallRuleInput {
+                    id: None,
+                    app_key: None,
+                    app_path: None,
+                    action: FirewallAction::Allow,
+                    remote: Some("incremental.test".into()),
+                    port: Some(443),
+                },
+                None,
+                2,
+            )
+            .unwrap();
+        assert!(!engine.rule_index.dirty);
+        assert_eq!(engine.rule_index.len, 2);
+        assert_eq!(engine.rule_index.stamp, engine.state.rules.stamp());
+        assert_eq!(second.remote.as_deref(), Some("incremental.test"));
+
+        let stamp_after_second = engine.state.rules.stamp();
+        engine.delete_rules(&["non-existent-id".into()], 3);
+        assert_eq!(engine.state.rules.stamp(), stamp_after_second);
+        assert!(!engine.rule_index.dirty);
+
+        let settings = engine.state.settings.clone();
+        engine.set_settings(settings, 4);
+        assert_eq!(engine.state.rules.stamp(), stamp_after_second);
+        assert!(!engine.rule_index.dirty);
+
+        // In-place mutation at identical (len, ptr) bumps TrackedRules stamp and rebuilds RuleIndex.
+        engine.state.rules[0] = FirewallRule {
+            remote: Some("mutated.test".into()),
+            ..saved
+        };
+        assert_ne!(stamp_after_match, engine.state.rules.stamp());
+        assert!(engine.policy(&make_flow("example.test"), true).is_none());
+        assert_eq!(
+            engine.decide(&make_flow("mutated.test")).unwrap().action,
+            FirewallAction::Block
+        );
     }
 }

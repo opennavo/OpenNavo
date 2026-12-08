@@ -149,15 +149,12 @@ fn plist_points_to_bundle(contents: &str, bundle: &std::path::Path) -> bool {
 }
 
 fn login_item_disabled(label: &str) -> bool {
-    let uid = std::process::Command::new("/usr/bin/id").arg("-u").output();
-    let Ok(uid) = uid else {
-        return false;
-    };
-    let Ok(uid) = String::from_utf8(uid.stdout) else {
-        return false;
-    };
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
     let Ok(output) = std::process::Command::new("/bin/launchctl")
-        .args(["print-disabled", &format!("gui/{}", uid.trim())])
+        .args(["print-disabled", &format!("gui/{uid}")])
         .output()
     else {
         return false;
@@ -240,14 +237,17 @@ pub fn status<R: tauri::Runtime>(
 }
 
 fn login_items_pane_new() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // macOS 15 renamed the pane; the old name stays for macOS 13 and 14.
-    std::process::Command::new("sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|value| login_items_pane_new_for(&value))
-        .unwrap_or(true)
+    *CACHED.get_or_init(|| {
+        std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|value| login_items_pane_new_for(&value))
+            .unwrap_or(true)
+    })
 }
 
 fn login_items_pane_new_for(version: &str) -> bool {

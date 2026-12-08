@@ -79,6 +79,7 @@ pub enum CoreEvent {
     InstallScanned(crate::security::InstallScanResult),
     AppSignaturesChanged(crate::security::AppSignaturesChanged),
     PasteBlocked(crate::security::PasteBlocked),
+    PasteBlockedResurface(crate::security::PasteBlocked),
     SecurityChanged(crate::security::SecurityChanged),
     AvProgress(crate::security::AvProgress),
     AvFinished(crate::security::AvScanResult),
@@ -114,6 +115,9 @@ pub fn sink(app: tauri::AppHandle) -> EventSink {
                 AppSignaturesChangedEvent(data).emit(&app)
             }
             CoreEvent::PasteBlocked(data) => crate::security::notify::paste_blocked(&app, data),
+            CoreEvent::PasteBlockedResurface(data) => {
+                crate::security::notify::paste_blocked_resurface(&app, data)
+            }
             CoreEvent::SecurityChanged(data) => SecurityChangedEvent(data).emit(&app),
             CoreEvent::AvProgress(data) => AvProgressEvent(data).emit(&app),
             CoreEvent::AvFinished(data) => {

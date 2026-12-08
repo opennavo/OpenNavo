@@ -51,4 +51,12 @@ describe('isOutdated', () => {
     expect(isOutdated('latest', '1.0')).toBe(false);
     expect(isOutdated('', '1.0')).toBe(false);
   });
+
+  it('Sorts hundreds of versions consistently across cache hits and bounded eviction (>512 entries)', () => {
+    const versions = Array.from({ length: 600 }, (_, index) => `1.${Math.floor(index / 10)}.${index % 10}`);
+    const shuffled = [...versions].reverse();
+    shuffled.sort((left, right) => compareVersions(left, right) ?? 0);
+    expect(shuffled).toEqual(versions);
+    expect(compareVersions('1.0.0', '1.59.9')).toBe(-1);
+  });
 });

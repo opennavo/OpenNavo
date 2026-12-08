@@ -11,10 +11,12 @@ export const ICON_PALETTE: readonly string[] = [
   color.status.success
 ];
 
+const utf8Encoder = new TextEncoder();
+
 /** FNV-1a 32-bit hash over UTF-8 bytes, returning an unsigned integer. */
 export function fnv1a32(input: string): number {
   let hash = 0x811c9dc5;
-  for (const byte of new TextEncoder().encode(input)) {
+  for (const byte of utf8Encoder.encode(input)) {
     hash ^= byte;
     hash = Math.imul(hash, 0x01000193);
   }

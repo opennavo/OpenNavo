@@ -95,15 +95,46 @@ pub(crate) fn wants_visible(app: &tauri::AppHandle) -> bool {
     app.try_state::<Popover>()
         .is_some_and(|popover| popover.0.lock().is_ok_and(|state| state.wanted))
 }
+const POPOVER_IDLE_RECLAIM_SECS: u64 = 20;
+
 pub fn hide<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    if let Some(state) = app.try_state::<Popover>()
-        && let Ok(mut state) = state.0.lock()
-    {
-        state.hide();
-    }
+    let generation = app.try_state::<Popover>().and_then(|state| {
+        state.0.lock().ok().map(|mut state| {
+            state.hide();
+            state.generation
+        })
+    });
     cancel(app);
     if let Some(window) = app.get_webview_window(POPOVER_LABEL) {
         let _ = window.hide();
+        if let Some(reclaim_gen) = generation {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(POPOVER_IDLE_RECLAIM_SECS)).await;
+                if handle.try_state::<Popover>().is_none_or(|p| {
+                    p.0.lock()
+                        .map_or(true, |s| s.wanted || s.generation != reclaim_gen)
+                }) {
+                    return;
+                }
+                let ui = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let should_destroy = ui.try_state::<Popover>().is_some_and(|p| {
+                        p.0.lock().is_ok_and(|mut s| {
+                            if !s.wanted && s.generation == reclaim_gen {
+                                s.ready = false;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    });
+                    if should_destroy && let Some(window) = ui.get_webview_window(POPOVER_LABEL) {
+                        let _ = window.destroy();
+                    }
+                });
+            });
+        }
     }
 }
 pub fn click(
@@ -121,8 +152,11 @@ pub fn click(
             return Ok(());
         }
     }
-    // Every module shares one webview; switching never navigates or reloads it.
+    // Every module shares one webview while open; rebuild lazily after idle reclamation.
     if app.get_webview_window(POPOVER_LABEL).is_none() {
+        if let Ok(mut state) = popover.0.lock() {
+            state.ready = false;
+        }
         let handle = app.clone();
         let window =
             WebviewWindowBuilder::new(app, POPOVER_LABEL, WebviewUrl::App(POPOVER_ROUTE.into()))
@@ -300,11 +334,9 @@ pub fn open_main<R: tauri::Runtime>(
     let router = app
         .try_state::<Arc<crate::deeplink::Router>>()
         .ok_or_else(|| AppError::new("E_UNKNOWN", "deeplink_router"))?;
-    if app.get_webview_window("main").is_none() {
-        return Err(AppError::new("E_UNKNOWN", "main_window_missing"));
-    }
-    // Present the main window before hiding this panel. The popover is the only surface left to report an
-    // error, so it must still be on screen if showing the window fails; on success it closes after.
+    // Ensure or lazily build the main window before touching this panel; a missing config/window in tests or
+    // build failure leaves the popover on screen to report the error.
+    crate::deeplink::ensure_main_window(app)?;
     crate::resident::set_activation(app, false);
     crate::tray::hide(app);
     crate::deeplink::show_main_window(app)?;

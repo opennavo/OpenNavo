@@ -9,6 +9,7 @@ from typing import Any, cast
 
 from fastmcp.server.auth import AccessToken, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
+from pydantic import PrivateAttr
 
 from opennavo_mcp.agent_client import AgentClient, AgentError
 from opennavo_mcp.config import Settings
@@ -50,6 +51,7 @@ class Authenticator:
         key = sha256(credential.token.encode()).hexdigest(), credential.ip
         entry = self.cache.get(key)
         if entry and entry[0] > monotonic():
+            self.cache.move_to_end(key)
             return entry[1]
         self.cache.pop(key, None)
         policy = await self.client.call(
@@ -72,21 +74,38 @@ class Authenticator:
         return identity
 
 
+class VerifiedAccessToken(AccessToken):
+    """Carries verified Credential and Identity across HTTP verification and middleware."""
+
+    _credential: Credential = PrivateAttr()
+    _identity: Identity = PrivateAttr()
+
+    def __init__(self, credential: Credential, identity: Identity) -> None:
+        super().__init__(
+            token=credential.token,
+            client_id=str(identity.policy["clientId"]),
+            scopes=identity.policy["permissions"],
+        )
+        self._credential = credential
+        self._identity = identity
+
+    @property
+    def verified(self) -> tuple[Credential, Identity]:
+        return self._credential, self._identity
+
+
 class GatewayVerifier(TokenVerifier):
     def __init__(self, authenticator: Authenticator):
         super().__init__()
         self.authenticator = authenticator
 
     async def verify_token(self, token: str) -> AccessToken | None:
+        cred = Credential(token, PEER.get())
         try:
-            identity = await self.authenticator.authenticate(Credential(token, PEER.get()))
+            identity = await self.authenticator.authenticate(cred)
         except AgentError:
             return None
-        return AccessToken(
-            token=token,
-            client_id=str(identity.policy["clientId"]),
-            scopes=identity.policy["permissions"],
-        )
+        return VerifiedAccessToken(cred, identity)
 
 
 def credential(settings: Settings) -> Credential:

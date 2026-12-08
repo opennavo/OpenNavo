@@ -9,7 +9,7 @@ import { RouterLink } from 'vue-router';
 import PackageGetButton from '@/components/package/PackageGetButton.vue';
 import SourceUpdateButton from './SourceUpdateButton.vue';
 import UpdateNotesSheet from './UpdateNotesSheet.vue';
-import type { OutdatedItem } from '@/ipc/bindings';
+import type { LocalApp, OutdatedItem } from '@/ipc/bindings';
 import { packageKey } from '@/ipc/client';
 import { useAppLocale } from '@/composables/useAppLocale';
 import { usePackageIdentity } from '@/composables/usePackageIdentity';
@@ -58,16 +58,30 @@ function identity(item: OutdatedItem) {
 
 /** The installed app a row can uninstall; Homebrew rows carry no app ID, so their cask finds it. */
 function uninstallTarget(item: OutdatedItem) {
-  const byId = localApps.find(item.appId ?? '');
+  const byId = item.appId
+    ? localApps.find(item.appId)
+    : item.bundleId && item.source !== 'homebrew'
+      ? localApps.findByBundleId(item.bundleId)
+      : undefined;
   if (byId || item.source !== 'homebrew' || item.kind !== 'cask') return byId;
   const byCatalog = localApps.findCask(item.token);
   if (byCatalog) return byCatalog;
   // Without a catalog match only the full Homebrew token remains; its last segment is the site's short name. One cask
   // can install several apps and they share that token, so the name must resolve to one cask, not one app; the
   // reviewed flow removes them together, so any removable app of it can open it.
-  const byShortName = localApps.items.filter(app => app.cask?.split('/').at(-1) === item.token);
-  if (new Set(byShortName.map(app => app.cask)).size !== 1) return undefined;
-  return byShortName.find(app => app.removable);
+  let matchedCask: string | null = null;
+  let removableMatch: LocalApp | undefined;
+  for (const app of localApps.items) {
+    const cask = app.cask;
+    if (!cask) continue;
+    const slash = cask.lastIndexOf('/');
+    const short = slash >= 0 ? cask.slice(slash + 1) : cask;
+    if (short !== item.token) continue;
+    if (matchedCask !== null && matchedCask !== cask) return undefined;
+    matchedCask = cask;
+    if (!removableMatch && app.removable) removableMatch = app;
+  }
+  return removableMatch;
 }
 
 function meta(item: OutdatedItem): string {
@@ -262,7 +276,8 @@ const rows = computed(() =>
           <!-- Rust refuses an update whose expected developer is not the installed app's (E_UPDATE_TEAM_MISMATCH). -->
           <SourceUpdateButton v-else-if="item.expectedTeamMatch !== false" :item="item" />
           <OnMenu
-            :items="menu(item)"
+            :items="[]"
+            :get-items="() => menu(item)"
             :label="t('common.more')"
             variant="ghost"
             size="sm"

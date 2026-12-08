@@ -5,7 +5,7 @@ import { useUpdateReviewConfirmStore } from './updateReviewConfirm';
 import { retryOptions } from './permissionPrompt';
 import { confirmationRefused } from '@/ipc/confirmation';
 import { useToasts } from '@/composables/useToasts';
-import { computed, ref } from 'vue';
+import { computed, markRaw, ref, shallowReactive, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { usePermissionGateStore } from './permissionGate';
 import type {
@@ -46,8 +46,25 @@ export const useTasksStore = defineStore('tasks', () => {
 
   const running = computed(() => active.value.find(task => task.state === 'running'));
   const queued = computed(() => active.value.filter(task => task.state === 'queued'));
-  const forPackage = (kind: TaskKind, token: string) =>
-    active.value.find(task => task.target?.kind === kind && task.target.token === token);
+  // Per-key reactive index: progress updates on one active task only invalidate readers of that package key,
+  // avoiding O(Cards × ActiveTasks) computed re-evaluation across hundreds of idle cards.
+  const activeByKey = shallowReactive(new Map<string, Task>());
+  function syncActiveIndex(list: readonly Task[]) {
+    const next = new Map<string, Task>();
+    for (const task of list) {
+      if (!task.target) continue;
+      const key = packageKey(task.target.kind, task.target.token);
+      if (!next.has(key)) next.set(key, task);
+    }
+    for (const key of activeByKey.keys()) {
+      if (!next.has(key)) activeByKey.delete(key);
+    }
+    for (const [key, task] of next) {
+      if (activeByKey.get(key) !== task) activeByKey.set(key, task);
+    }
+  }
+  watch(active, list => syncActiveIndex(list), { flush: 'sync', deep: true });
+  const forPackage = (kind: TaskKind, token: string) => activeByKey.get(packageKey(kind, token));
 
   // A step without measurable progress (the scan before installing) reports null mid-task; small progress rings hold
   // the last known value through it instead of dropping back to 0.
@@ -71,7 +88,7 @@ export const useTasksStore = defineStore('tasks', () => {
         if (task.state === 'queued' || task.state === 'running') current.set(task.id, task);
         else current.delete(task.id);
       }
-      active.value = [...current.values()];
+      active.value = [...current.values()].map(item => markRaw(item));
       loaded.value = true;
       pruneLogs();
     } finally {
@@ -97,8 +114,9 @@ export const useTasksStore = defineStore('tasks', () => {
   }
 
   const promptedUpdates = new Set<string>();
-  function applyUpdate(task: Task | null) {
-    if (!task) return;
+  function applyUpdate(rawTask: Task | null) {
+    if (!rawTask) return;
+    const task = markRaw(rawTask);
     for (const changes of pendingReads) changes.set(task.id, task);
     const index = active.value.findIndex(item => item.id === task.id);
     if (task.percent !== null) lastPercent.set(task.id, task.percent);
@@ -146,16 +164,21 @@ export const useTasksStore = defineStore('tasks', () => {
 
   function appendLog(event: TaskLogEvent) {
     // Ignore late events for evicted tasks; full logs remain available on disk.
-    if (![...active.value, ...finished.value].some(task => task.id === event.id)) return;
-    const lines = [...(logs.value[event.id] ?? []), ...event.lines.slice(-LOG_LIMIT)].slice(-LOG_LIMIT);
-    const retained: string[] = [];
+    if (!active.value.some(task => task.id === event.id) && !finished.value.some(task => task.id === event.id)) return;
+    const prev = logs.value[event.id];
+    const incoming = event.lines.length > LOG_LIMIT ? event.lines.slice(-LOG_LIMIT) : event.lines;
+    const combined = prev ? [...prev, ...incoming] : incoming;
+    const lines = combined.length > LOG_LIMIT ? combined.slice(-LOG_LIMIT) : combined;
+    const reversed: string[] = [];
     let remaining = LOG_CHAR_LIMIT;
     for (let index = lines.length - 1; index >= 0 && remaining > 0; index -= 1) {
-      const line = lines[index]!.slice(-remaining);
-      retained.unshift(line);
+      const raw = lines[index]!;
+      const line = raw.length > remaining ? raw.slice(-remaining) : raw;
+      reversed.push(line);
       remaining -= line.length;
     }
-    logs.value[event.id] = retained;
+    reversed.reverse();
+    logs.value[event.id] = markRaw(reversed);
   }
 
   let upgradeTail: Promise<unknown> = Promise.resolve();

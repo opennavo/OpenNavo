@@ -4,8 +4,11 @@ import { randomUUID } from 'node:crypto';
 import type { PublicComponents, SiteSettings } from '@opennavo/api';
 import { BRAND, LOCALES, VERSION_PAGE_MIN_NOTES } from '@opennavo/shared';
 import {
+  packageSitemapBucket,
   packageSitemapName,
   packageSitemaps,
+  SITEMAP_BUCKET_COUNT,
+  sitemapBucketIndex,
   VERSIONS_SITEMAP_PILOT_TOKENS,
   type PackageSitemapGroup
 } from '../../shared/utils/sitemapBuckets';
@@ -159,15 +162,18 @@ export default defineNitroPlugin(nitroApp => {
         throw createError({ statusCode: 410, statusMessage: 'Sitemap gone' });
       const pilot = pilotTokenSet(settings);
       const policy = policyKey(settings);
+      const bucketIndex = sitemapBucketIndex(ctx.sitemapName);
       const records = (
         group === 'versions'
           ? (
               await Promise.all([
-                cachedPackages('apps', policy),
-                settings.pages.fontsSitemap ? cachedPackages('fonts', policy) : Promise.resolve([] as SitemapRecord[])
+                cachedPackages('apps', policy, bucketIndex),
+                settings.pages.fontsSitemap
+                  ? cachedPackages('fonts', policy, bucketIndex)
+                  : Promise.resolve([] as SitemapRecord[])
               ])
             ).flat()
-          : await cachedPackages(group, policy)
+          : await cachedPackages(group, policy, bucketIndex)
       ).filter(record => !pilotOnly || pilot.has(record.token));
       const page = group === 'versions' ? 'versions' : 'overview';
       const urls = records
@@ -228,6 +234,8 @@ interface SitemapRecord {
 }
 interface PackageSnapshot {
   keys: string[];
+  /** Per-bucket chunk indices into `keys` so individual bucket renders read only their slice. */
+  buckets?: number[][];
   /** Until then the snapshot is fresh; afterwards it still answers while a rebuild runs. */
   expires: number;
 }
@@ -290,9 +298,12 @@ async function populatedPackageSitemaps(): Promise<Set<string>> {
 // Coalesce reads and rebuilds, including callers that observed missing chunks. Each server has
 // its own in-flight maps; shared Redis snapshots remain immutable.
 type PackageCacheKey = `${PackageGroup}:${string}`;
-const packageReads = new Map<PackageCacheKey, Promise<SitemapRecord[]>>();
+type PackageReadKey = `${PackageCacheKey}:${number | 'all'}`;
+const packageReads = new Map<PackageReadKey, Promise<SitemapRecord[]>>();
 const packageRebuilds = new Map<PackageCacheKey, Promise<SitemapRecord[]>>();
 const rebuildFailedAt = new Map<PackageCacheKey, number>();
+const inFlightManifests = new Map<string, Promise<PackageSnapshot | null>>();
+const inFlightChunks = new Map<string, Promise<SitemapRecord[] | null>>();
 // Full records belong only to active requests/rebuilds. Storage owns the snapshots, so an idle
 // process retains no assembled catalog and a refresh cannot pin the previous catalog in a local cache.
 
@@ -313,19 +324,22 @@ function manifestKey(group: PackageGroup, policy: string) {
   return `sitemap-package-manifest-v4-${PAGE_SIZE}:${policy}:${group}`;
 }
 
-function cachedPackages(group: PackageGroup, policy: string): Promise<SitemapRecord[]> {
+function cachedPackages(group: PackageGroup, policy: string, bucketIndex?: number): Promise<SitemapRecord[]> {
   const cacheKey: PackageCacheKey = `${group}:${policy}`;
-  const pending = packageReads.get(cacheKey);
+  const fullInFlight = packageRebuilds.get(cacheKey) ?? packageReads.get(`${cacheKey}:all`);
+  if (fullInFlight) return fullInFlight;
+  const readKey: PackageReadKey = `${cacheKey}:${bucketIndex ?? 'all'}`;
+  const pending = packageReads.get(readKey);
   if (pending) return pending;
-  const read = readPackages(group, policy).finally(() => packageReads.delete(cacheKey));
-  packageReads.set(cacheKey, read);
+  const read = readPackages(group, policy, bucketIndex).finally(() => packageReads.delete(readKey));
+  packageReads.set(readKey, read);
   return read;
 }
 
-async function readPackages(group: PackageGroup, policy: string): Promise<SitemapRecord[]> {
+async function readPackages(group: PackageGroup, policy: string, bucketIndex?: number): Promise<SitemapRecord[]> {
   // A live rebuild reads every catalog page. Do not amplify a Redis outage with that work.
   // Missing/evicted snapshots still use the existing live rebuild below.
-  const snapshot = await retrySnapshotRead(() => readSnapshot(group, policy), group);
+  const snapshot = await retrySnapshotRead(() => readSnapshot(group, policy, bucketIndex), group);
   // Without a complete snapshot the request waits for the catalog and fails if the API does.
   if (!snapshot) return rebuildPackages(group, policy);
   if (snapshot.expires <= Date.now()) refreshPackages(group, policy);
@@ -348,20 +362,51 @@ async function retrySnapshotRead<T>(read: () => Promise<T>, group: PackageGroup)
   }
 }
 
-async function readSnapshot(group: PackageGroup, policy: string) {
+function readManifestOnce(storage: ReturnType<typeof useStorage>, key: string): Promise<PackageSnapshot | null> {
+  const pending = inFlightManifests.get(key);
+  if (pending) return pending;
+  const work = storage.getItem<PackageSnapshot>(key).finally(() => inFlightManifests.delete(key));
+  inFlightManifests.set(key, work);
+  return work;
+}
+
+function readChunkOnce(storage: ReturnType<typeof useStorage>, key: string): Promise<SitemapRecord[] | null> {
+  const pending = inFlightChunks.get(key);
+  if (pending) return pending;
+  const work = storage.getItem<SitemapRecord[]>(key).finally(() => inFlightChunks.delete(key));
+  inFlightChunks.set(key, work);
+  return work;
+}
+
+async function readSnapshot(group: PackageGroup, policy: string, bucketIndex?: number) {
   const storage = useStorage('cache');
   // A rebuild that publishes between reading the manifest and its chunks reclaims those chunks:
   // read the manifest once more before treating the snapshot as lost (evicted).
   let seen: string | undefined;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const manifest = await storage.getItem<PackageSnapshot>(manifestKey(group, policy));
+    const manifest = await readManifestOnce(storage, manifestKey(group, policy));
     if (!manifest || manifest.keys.join() === seen) return undefined;
-    // Read sequentially so only one chunk is live beside the assembled snapshot. Promise.all + flat()
-    // briefly retained every chunk and then copied every record a second time during crawler bursts.
+    const hasBucketMap =
+      bucketIndex !== undefined && Array.isArray(manifest.buckets) && manifest.buckets.length === SITEMAP_BUCKET_COUNT;
+    const mappedIndices = hasBucketMap
+      ? manifest.buckets![bucketIndex]!.filter(
+          index => Number.isInteger(index) && index >= 0 && index < manifest.keys.length
+        )
+      : undefined;
+    const readIndices =
+      mappedIndices === undefined
+        ? manifest.keys.map((_, index) => index)
+        : mappedIndices.length > 0
+          ? mappedIndices
+          : manifest.keys.length > 0
+            ? [0]
+            : [];
+    const readSet = new Set(readIndices);
+    // Read sequentially so only one chunk is live beside the assembled snapshot.
     const records: SitemapRecord[] = [];
     let complete = true;
-    for (const key of manifest.keys) {
-      const chunk = await storage.getItem<SitemapRecord[]>(key);
+    for (const index of readIndices) {
+      const chunk = await readChunkOnce(storage, manifest.keys[index]!);
       if (!chunk) {
         complete = false;
         break;
@@ -369,6 +414,15 @@ async function readSnapshot(group: PackageGroup, policy: string) {
       if (records.length + chunk.length > MAX_SNAPSHOT_RECORDS)
         throw new Error(`Sitemap ${group} snapshot exceeds the ${MAX_SNAPSHOT_RECORDS}-record limit`);
       records.push(...chunk);
+    }
+    if (complete && readSet.size < manifest.keys.length) {
+      for (let index = 0; index < manifest.keys.length; index += 1) {
+        if (readSet.has(index)) continue;
+        if (!(await storage.hasItem(manifest.keys[index]!))) {
+          complete = false;
+          break;
+        }
+      }
     }
     if (complete) return { records, expires: manifest.expires };
     seen = manifest.keys.join();
@@ -403,28 +457,55 @@ async function writeSnapshot(group: PackageGroup, policy: string): Promise<Sitem
   const storage = useStorage('cache');
   const version = randomUUID();
   const keys: string[] = [];
-  const records: SitemapRecord[] = [];
+  const byBucket: SitemapRecord[][] = Array.from({ length: SITEMAP_BUCKET_COUNT }, () => []);
+  let totalRecords = 0;
+  let records: SitemapRecord[] = [];
   let previous: PackageSnapshot | null;
   try {
-    // Fetch, slim, and persist one API page at a time. The old implementation retained every chunk and
-    // then called flat(), creating a second full catalog-sized array at the peak of every rebuild.
+    // Slim one API page at a time, then order records by deterministic bucket hash so each
+    // sub-sitemap bucket reads only its own chunk slice instead of deserializing the full catalog.
     await loadPackagePages(group, async page => {
-      if (records.length + page.length > MAX_SNAPSHOT_RECORDS)
+      if (totalRecords + page.length > MAX_SNAPSHOT_RECORDS)
         throw new Error(`Sitemap ${group} snapshot exceeds the ${MAX_SNAPSHOT_RECORDS}-record limit`);
-      const key = `sitemap-package-snapshots-v2:${group}:${version}:${keys.length}`;
-      await storage.setItem(key, page, { ttl: SNAPSHOT_TTL_SECONDS });
-      if (!(await storage.hasItem(key))) {
-        throw new Error('Sitemap snapshot chunk was not stored');
+      for (const record of page) {
+        byBucket[packageSitemapBucket(record.token)]!.push(record);
       }
-      keys.push(key);
-      records.push(...page);
+      totalRecords += page.length;
     });
+    records = byBucket.flat();
+    const buckets: number[][] = Array.from({ length: SITEMAP_BUCKET_COUNT }, () => []);
+    const slices: SitemapRecord[][] = [];
+    if (records.length === 0) {
+      slices.push([]);
+    } else {
+      for (let offset = 0; offset < records.length; offset += PAGE_SIZE) {
+        slices.push(records.slice(offset, offset + PAGE_SIZE));
+      }
+    }
+    for (const slice of slices) {
+      for (const page of chunkRecords(slice)) {
+        const chunkIndex = keys.length;
+        const key = `sitemap-package-snapshots-v2:${group}:${version}:${chunkIndex}`;
+        await storage.setItem(key, page, { ttl: SNAPSHOT_TTL_SECONDS });
+        if (!(await storage.hasItem(key))) {
+          throw new Error('Sitemap snapshot chunk was not stored');
+        }
+        keys.push(key);
+        const present = new Set<number>();
+        for (const record of page) {
+          present.add(packageSitemapBucket(record.token));
+        }
+        for (const bucketIndex of present) {
+          buckets[bucketIndex]!.push(chunkIndex);
+        }
+      }
+    }
     // Read the manifest being replaced right before replacing it, so a snapshot another server
     // published in the meantime is reclaimed as well.
     previous = await storage.getItem<PackageSnapshot>(manifestKey(group, policy));
     await storage.setItem(
       manifestKey(group, policy),
-      { keys, expires: Date.now() + SNAPSHOT_FRESH_MS },
+      { keys, buckets, expires: Date.now() + SNAPSHOT_FRESH_MS },
       { ttl: SNAPSHOT_TTL_SECONDS }
     );
   } catch (error) {
@@ -437,10 +518,10 @@ async function writeSnapshot(group: PackageGroup, policy: string): Promise<Sitem
   return records;
 }
 
-/** Streams API pages as bounded chunks; callers decide whether to persist or consume each chunk. */
+/** Streams API pages as slimmed records; callers decide how to partition and persist them. */
 async function loadPackagePages(
   group: 'apps' | 'fonts',
-  onChunk: (chunk: SitemapRecord[]) => Promise<void>
+  onPage: (page: SitemapRecord[]) => Promise<void>
 ): Promise<void> {
   // Rows can be fewer than the page size (the API filters by index policy); total counts candidates.
   for (let current = 1; ; current += 1) {
@@ -452,7 +533,7 @@ async function loadPackagePages(
     const records = page.data.records.filter(
       record => (record.kind === 'cask' || record.kind === 'link') && record.token !== BRAND.caskToken
     );
-    for (const chunk of chunkRecords(records.map(slimRecord))) await onChunk(chunk);
+    await onPage(records.map(slimRecord));
     if (current * PAGE_SIZE >= page.data.total) return;
   }
 }

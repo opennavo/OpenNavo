@@ -1,4 +1,4 @@
-import { computed, ref, watch } from 'vue';
+import { computed, markRaw, ref, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
 import { usePermissionGateStore } from './permissionGate';
 import type { AppPlan, DeleteMode, LocalApp, PlanItem, ScanProgress, Task, UninstallPlan } from '@/ipc/bindings';
@@ -46,10 +46,24 @@ export interface PlanGroup {
 }
 
 export function planGroups(app: AppPlan): PlanGroup[] {
-  return GROUP_ORDER.flatMap(key => {
-    const items = app.items.filter(item => groupOf(item) === key);
-    return items.length ? [{ key, items }] : [];
-  });
+  const buckets = new Map<GroupKey, PlanItem[]>();
+  for (let i = 0; i < app.items.length; i += 1) {
+    const item = app.items[i]!;
+    const key = groupOf(item);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+  const out: PlanGroup[] = [];
+  for (let i = 0; i < GROUP_ORDER.length; i += 1) {
+    const key = GROUP_ORDER[i]!;
+    const items = buckets.get(key);
+    if (items?.length) out.push({ key, items });
+  }
+  return out;
 }
 
 const sizeOf = (items: readonly PlanItem[]) => items.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0);
@@ -103,10 +117,10 @@ export const useUninstallStore = defineStore('uninstall', () => {
   const stage = ref<UninstallStage>('idle');
   const appIds = ref<string[]>([]);
   /** The apps as they were when this session started: after uninstalling they leave local_apps_list. */
-  const targets = ref<LocalApp[]>([]);
+  const targets = shallowRef<LocalApp[]>([]);
   const requestId = ref<string | null>(null);
-  const progress = ref<ScanProgress | null>(null);
-  const plan = ref<UninstallPlan | null>(null);
+  const progress = shallowRef<ScanProgress | null>(null);
+  const plan = shallowRef<UninstallPlan | null>(null);
   /** itemId → checked; required items are always included regardless. */
   const selected = ref<Record<string, boolean>>({});
   /** Batch: apps the user removed from this run. */
@@ -126,7 +140,8 @@ export const useUninstallStore = defineStore('uninstall', () => {
 
   const open = computed(() => stage.value !== 'idle' && !background.value);
   const apps = computed(() => plan.value?.apps ?? []);
-  const included = computed(() => apps.value.filter(app => !excluded.value.includes(app.appId)));
+  const excludedSet = computed(() => new Set(excluded.value));
+  const included = computed(() => apps.value.filter(app => !excludedSet.value.has(app.appId)));
   const isChecked = (item: PlanItem) => item.required || Boolean(selected.value[item.id]);
   const chosen = computed(() => included.value.flatMap(app => app.items.filter(isChecked)));
   const chosenBytes = computed(() => sizeOf(chosen.value));
@@ -264,7 +279,7 @@ export const useUninstallStore = defineStore('uninstall', () => {
   }
 
   const setItem = (id: string, value: boolean) => {
-    selected.value = { ...selected.value, [id]: value };
+    selected.value[id] = value;
   };
   function setItems(items: readonly PlanItem[], value: boolean) {
     const next = { ...selected.value };
@@ -354,29 +369,42 @@ export const useUninstallStore = defineStore('uninstall', () => {
   function retain(task: Task) {
     const previous = retainedTasks.value[task.id];
     if (previous && (isFinished(previous) || (previous.state === 'running' && task.state === 'queued'))) return;
-    retainedTasks.value[task.id] = task;
+    retainedTasks.value[task.id] = markRaw(task);
   }
 
   // Retain session results independently of the bounded notification cache.
+  // Short-circuit immediately with zero allocations whenever no uninstall session or detached run is active.
   watch(
-    () => [...tasks.active, ...tasks.finished],
-    current => {
-      for (const task of current) {
-        if (
-          taskIds.value.includes(task.id) ||
-          (stage.value === 'submitting' &&
-            task.options?.planId === plan.value?.planId &&
-            (task.id in retainedTasks.value || Object.keys(retainedTasks.value).length < 100))
-        )
-          retain(task);
-        for (const run of detached.value) {
-          const previous = run.tasks[task.id];
-          if (run.taskIds.includes(task.id) && !(previous && isFinished(previous))) run.tasks[task.id] = task;
+    [() => tasks.active, () => tasks.finished],
+    ([activeList, finishedList]) => {
+      const hasSession = taskIds.value.length > 0 || stage.value === 'submitting';
+      const hasDetached = detached.value.length > 0;
+      if (!hasSession && !hasDetached) return;
+      const taskIdSet = taskIds.value.length ? new Set(taskIds.value) : null;
+      const inspect = (list: readonly Task[]) => {
+        for (let i = 0; i < list.length; i += 1) {
+          const task = list[i]!;
+          if (
+            taskIdSet?.has(task.id) ||
+            (stage.value === 'submitting' &&
+              task.options?.planId === plan.value?.planId &&
+              (task.id in retainedTasks.value || Object.keys(retainedTasks.value).length < 100))
+          )
+            retain(task);
+          if (hasDetached) {
+            for (const run of detached.value) {
+              const previous = run.tasks[task.id];
+              if (run.taskIds.includes(task.id) && !(previous && isFinished(previous)))
+                run.tasks[task.id] = markRaw(task);
+            }
+          }
         }
-      }
-      settleDetached();
+      };
+      inspect(activeList);
+      inspect(finishedList);
+      if (hasDetached) settleDetached();
     },
-    { flush: 'sync' }
+    { flush: 'sync', deep: true }
   );
   const sessionTasks = computed(() =>
     taskIds.value.flatMap(id => (retainedTasks.value[id] ? [retainedTasks.value[id]!] : []))
@@ -389,7 +417,7 @@ export const useUninstallStore = defineStore('uninstall', () => {
     const current = sessionTasks.value;
     if (current.length === taskIds.value.length && current.every(isFinished)) stage.value = 'done';
   }
-  watch(sessionTasks, settle, { deep: true });
+  watch(sessionTasks, settle);
 
   function announceCurrent() {
     announcements.value = [
@@ -447,7 +475,12 @@ export const useUninstallStore = defineStore('uninstall', () => {
     completedOperations.add(id);
     if (completedOperations.size > 1000) completedOperations.delete(completedOperations.values().next().value!);
     const task = retainedTasks.value[id];
-    if (task?.outcome) task.outcome = { ...task.outcome, restorable: false };
+    if (task?.outcome) {
+      retainedTasks.value[id] = markRaw({
+        ...task,
+        outcome: { ...task.outcome, restorable: false }
+      });
+    }
   }
 
   function batchFailure(failures: unknown[], detail: object): IpcError {

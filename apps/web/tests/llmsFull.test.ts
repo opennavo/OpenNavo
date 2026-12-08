@@ -137,6 +137,43 @@ describe('llms-full', () => {
     }
   });
 
+  it('coalesces concurrent cold-start requests into a single catalog fetch', async () => {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>(resolve => {
+      releaseGate = resolve;
+    });
+    const fetch = vi.fn(async (url: string, options: { query?: Record<string, string | number> }) => {
+      await gate;
+      const path = new URL(url).pathname;
+      if (path.endsWith('/categories')) return { data: fixture().categories };
+      if (path.endsWith('/collections')) return { data: { total: 1, records: fixture().collections } };
+      if (path.endsWith('/articles')) return { data: { total: 1, records: fixture().articles } };
+      const query = options.query ?? {};
+      if (query.kind === 'cask') return { data: { total: 5_160, records: [] } };
+      if (query.kind === 'link') return { data: { total: 33, records: [] } };
+      if (query.sort === 'popular') return { data: { total: 5193, records: fixture().apps } };
+      return { data: { total: 0, records: [] } };
+    });
+    vi.stubGlobal('$fetch', fetch);
+    vi.stubGlobal('useRuntimeConfig', () => ({
+      llmsEnabled: true,
+      public: { siteUrl: 'https://opennavo.example', apiBase: 'https://api.opennavo.example/api/v1' }
+    }));
+    const a = eventFor('/llms-full.txt');
+    const b = eventFor('/llms-full.txt');
+    try {
+      const pending = Promise.all([handler(a.event), handler(b.event)]);
+      releaseGate();
+      const [bodyA, bodyB] = await pending;
+      expect(bodyA).toBe(bodyB);
+      expect(fetch).toHaveBeenCalledTimes(6);
+    } finally {
+      a.socket.destroy();
+      b.socket.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('returns 404 when disabled and keeps the stable sections when the API fails', async () => {
     vi.stubGlobal('$fetch', vi.fn());
     vi.stubGlobal('useRuntimeConfig', () => ({

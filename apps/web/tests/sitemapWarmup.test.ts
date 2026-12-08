@@ -3,7 +3,12 @@ import { Socket } from 'node:net';
 import { createEvent } from 'h3';
 import { LOAD_SHED_DEFAULTS, LoadShedState, shedRequest } from '../server/utils/loadShed';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SITEMAP_WARMUP_PATHS, warmSitemaps } from '../server/utils/sitemapWarmup';
+import {
+  acquireRedisWarmupLock,
+  SITEMAP_WARMUP_LOCK_TTL_SECONDS,
+  SITEMAP_WARMUP_PATHS,
+  warmSitemaps
+} from '../server/utils/sitemapWarmup';
 
 beforeEach(() => {
   vi.stubGlobal('getSiteSettings', async () => ({ pages: { fontsSitemap: true, versionsSitemap: true } }));
@@ -281,5 +286,100 @@ describe('sitemap startup warmup', () => {
     });
     await warmSitemaps(fetch, () => stopped);
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('coordinates across replicas via Redis SET NX EX lock and releases atomically only on incomplete warmup', async () => {
+    const store = new Map<string, string>();
+    const makeLazyClient = () => {
+      let connected = false;
+      let errorListenerAttached = false;
+      return {
+        on: vi.fn((event: 'error') => {
+          if (event === 'error') errorListenerAttached = true;
+        }),
+        connect: vi.fn(async () => {
+          expect(errorListenerAttached).toBe(true);
+          connected = true;
+        }),
+        set: vi.fn(async (key: string, value: string, mode: 'EX', ttl: number, nx: 'NX') => {
+          if (!connected) {
+            throw new Error("Stream isn't writeable and enableOfflineQueue options is false");
+          }
+          expect(mode).toBe('EX');
+          expect(ttl).toBe(SITEMAP_WARMUP_LOCK_TTL_SECONDS);
+          expect(nx).toBe('NX');
+          if (store.has(key)) return null;
+          store.set(key, value);
+          return 'OK' as const;
+        }),
+        eval: vi.fn(async (_script: string, numkeys: number, key: string, expectedToken: string) => {
+          if (!connected) {
+            throw new Error("Stream isn't writeable and enableOfflineQueue options is false");
+          }
+          expect(numkeys).toBe(1);
+          if (store.get(key) === expectedToken) {
+            store.delete(key);
+            return 1;
+          }
+          return 0;
+        }),
+        quit: vi.fn(async () => {
+          if (!connected) throw new Error('not connected');
+          connected = false;
+          return 'OK';
+        }),
+        disconnect: vi.fn(() => {
+          connected = false;
+        })
+      };
+    };
+    const lockKey = 'opennavo:web:cache:build-1:abc:sitemap-warmup:lock';
+    const fetchA = vi.fn(async () => ({ status: 200 }));
+    const fetchB = vi.fn(async () => ({ status: 200 }));
+
+    await Promise.all([
+      warmSitemaps(fetchA, undefined, undefined, true, {
+        acquireLock: () => acquireRedisWarmupLock('redis://cache.test/0', lockKey, undefined, makeLazyClient)
+      }),
+      warmSitemaps(fetchB, undefined, undefined, true, {
+        acquireLock: () => acquireRedisWarmupLock('redis://cache.test/0', lockKey, undefined, makeLazyClient)
+      })
+    ]);
+
+    expect(fetchA).toHaveBeenCalledTimes(25);
+    expect(fetchB).not.toHaveBeenCalled();
+    expect(console.info).toHaveBeenCalledWith(expect.stringContaining('outcome=skipped_locked'));
+    // Successful warmup retains the short-TTL lock so a slightly delayed sibling replica also skips.
+    expect(store.has(lockKey)).toBe(true);
+
+    // Atomic Lua release never deletes a lock whose token was already replaced by another replica.
+    store.clear();
+    const lock = await acquireRedisWarmupLock('redis://cache.test/0', lockKey, undefined, makeLazyClient);
+    expect(lock).not.toBeNull();
+    store.set(lockKey, 'other-replica-token');
+    await lock!.release();
+    expect(store.get(lockKey)).toBe('other-replica-token');
+
+    // An aborted/incomplete warmup releases its own lock so another replica can take over.
+    store.clear();
+    let stopEarly = false;
+    const fetchCancelled = vi.fn(async () => {
+      stopEarly = true;
+      return { status: 200 };
+    });
+    await warmSitemaps(fetchCancelled, () => stopEarly, undefined, true, {
+      acquireLock: () => acquireRedisWarmupLock('redis://cache.test/0', lockKey, undefined, makeLazyClient)
+    });
+    expect(store.has(lockKey)).toBe(false);
+
+    // Lock transport errors fail open rather than leaving sitemaps cold.
+    const fetchFallback = vi.fn(async () => ({ status: 200 }));
+    await warmSitemaps(fetchFallback, undefined, undefined, false, {
+      includeVersions: false,
+      acquireLock: async () => {
+        throw new Error('Redis connection refused');
+      }
+    });
+    expect(fetchFallback).toHaveBeenCalledTimes(9);
   });
 });

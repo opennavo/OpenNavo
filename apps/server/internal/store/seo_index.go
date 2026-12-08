@@ -214,12 +214,16 @@ func (s *Store) IndexReportRows(ctx context.Context) ([]IndexRow, error) {
 	return s.indexRowsQuery(ctx, indexOverviewSelect, "true", "ORDER BY p.first_seen_at DESC,p.id DESC")
 }
 
+func IndexPolicyFromSettings(settings SEOSettings) seo.Policy {
+	policy := settings.Pages.IndexPolicy
+	since, _ := time.Parse(time.RFC3339, policy.Since)
+	return seo.Policy{IntentPagesEnabled: settings.Pages.IntentPagesEnabled, SitemapMinInstalls: settings.Pages.SitemapMinInstalls, SitemapNonEnglishTopN: settings.Pages.SitemapNonEnglishTopN, Mode: policy.Mode, Scope: policy.Scope, Since: since, VersionsSitemap: settings.Pages.VersionsSitemap, FontsSitemap: settings.Pages.FontsSitemap, TranslationMode: settings.Pages.TranslationMode, TranslationLocales: settings.Pages.TranslationLocales, VersionsMinNotesChars: settings.Pages.VersionsMinNotesChars, OpenLocales: settings.Pages.OpenLocales}
+}
+
 func (s *Store) IndexPolicy(ctx context.Context) (seo.Policy, error) {
 	row, err := s.SEOSettings(ctx)
 	if err != nil {
 		return seo.Policy{IntentPagesEnabled: row.Settings.Pages.IntentPagesEnabled}, err
 	}
-	policy := row.Settings.Pages.IndexPolicy
-	since, _ := time.Parse(time.RFC3339, policy.Since)
-	return seo.Policy{IntentPagesEnabled: row.Settings.Pages.IntentPagesEnabled, SitemapMinInstalls: row.Settings.Pages.SitemapMinInstalls, SitemapNonEnglishTopN: row.Settings.Pages.SitemapNonEnglishTopN, Mode: policy.Mode, Scope: policy.Scope, Since: since, VersionsSitemap: row.Settings.Pages.VersionsSitemap, FontsSitemap: row.Settings.Pages.FontsSitemap, TranslationMode: row.Settings.Pages.TranslationMode, TranslationLocales: row.Settings.Pages.TranslationLocales, VersionsMinNotesChars: row.Settings.Pages.VersionsMinNotesChars, OpenLocales: row.Settings.Pages.OpenLocales}, nil
+	return IndexPolicyFromSettings(row.Settings), nil
 }

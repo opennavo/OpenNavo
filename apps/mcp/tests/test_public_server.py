@@ -914,6 +914,31 @@ async def test_public_gcra_purges_expired_buckets_on_access() -> None:
     assert list(limiter._buckets) == ["fresh"]  # pyright: ignore[reportPrivateUsage]
 
 
+async def test_public_gcra_skips_full_sweeps_while_all_buckets_remain_unexpired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter = PublicGCRALimiter(2, 60, max_entries=4)
+    sweeps = 0
+    original = limiter._sweep_expired  # pyright: ignore[reportPrivateUsage]
+
+    def count_sweep(current: float) -> None:
+        nonlocal sweeps
+        sweeps += 1
+        original(current)
+
+    monkeypatch.setattr(limiter, "_sweep_expired", count_sweep)
+    for index in range(4):
+        assert (await limiter.check(f"active-{index}", now=0.0))[0] is True
+    # Overflow flood while _min_expires (30.0) > current (10.0) does O(1) checks with zero sweeps.
+    for index in range(50):
+        await limiter.check(f"overflow-{index}", now=10.0)
+    assert sweeps == 0
+    # Once _min_expires is reached and >= 5s elapsed, one sweep reclaims all expired entries.
+    assert (await limiter.check("after-expiry", now=35.0))[0] is True
+    assert sweeps == 1
+    assert list(limiter._buckets) == ["after-expiry"]  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.parametrize(
     ("trusted", "forwarded", "expected"),
     [

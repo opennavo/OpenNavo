@@ -14,7 +14,7 @@ export function usePackageSummary() {
 
   function primaryCategory(item: LocalItem): PackageSummary['primaryCategory'] {
     const slug = item.categories[0];
-    const category = slug ? catalog.categories.find((entry: CategoryItem) => entry.slug === slug) : undefined;
+    const category: CategoryItem | undefined = slug ? catalog.categoryBySlug.get(slug) : undefined;
     return category ? { slug: category.slug, name: category.name, icon: category.icon } : null;
   }
 

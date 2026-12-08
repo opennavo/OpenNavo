@@ -40,22 +40,25 @@ impl History {
                 pending: Vec::new(),
             }))
     }
-    fn record(&mut self, now: DateTime<Utc>, version: &str, locale: &str) {
+    fn record(&mut self, now: DateTime<Utc>, version: &str, locale: &str) -> bool {
         let cutoff = now - chrono::Duration::milliseconds(WEEK);
+        let before_pending = self.pending.len();
+        let before_sent = self.sent.len();
         self.pending
             .retain(|a| a.occurred_at >= cutoff && a.occurred_at <= now);
         self.sent
             .retain(|date, _| date >= &day(cutoff) && date <= &day(now));
+        let mut changed = self.pending.len() != before_pending || self.sent.len() != before_sent;
         let date = day(now);
         if self.sent.get(&date).is_some_and(|v| v == version) {
-            return;
+            return changed;
         }
         if self
             .pending
             .iter()
             .any(|a| day(a.occurred_at) == date && a.version == version)
         {
-            return;
+            return changed;
         }
         self.pending.retain(|a| day(a.occurred_at) != date);
         self.pending.push(Activity {
@@ -65,6 +68,8 @@ impl History {
             version: version.into(),
             locale: locale.into(),
         });
+        changed = true;
+        changed
     }
     fn acknowledge(&mut self, activity: &Activity, reporting_day: &str) {
         self.sent
@@ -143,9 +148,12 @@ async fn tick(
             .settings
             .read()
             .map_err(|_| AppError::new("E_UNKNOWN", "settings_poisoned"))?;
+        let raw_exists = core.database.meta(HISTORY_KEY)?.is_some();
         history = History::load(core)?;
-        history.record(now, version, settings.locale.as_str());
-        history.save(core)?;
+        // Only write to SQLite when the record mutated history or persisted the initial anonymous ID.
+        if history.record(now, version, settings.locale.as_str()) || !raw_exists {
+            history.save(core)?;
+        }
     }
     for activity in history.pending.clone() {
         match attempt(client, url, &activity).await {

@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <bsm/libbsm.h>
 NSString *FWOwnTeam(void);
+NSString *FWOwnTeamResolved(BOOL *deterministic);
 BOOL FWAuthorize(audit_token_t token, NSString *identifier);
 BOOL FWAuthorizeWithDetail(audit_token_t token, NSString *identifier, NSString **detail);
 NSDictionary *FWIdentifyPath(NSString *path);

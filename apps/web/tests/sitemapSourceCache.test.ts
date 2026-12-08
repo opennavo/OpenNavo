@@ -518,6 +518,46 @@ describe('sitemap source snapshot cache', () => {
     expect(Math.max(...sizes)).toBeLessThan(MAX_CACHE_ENTRY_BYTES);
   });
 
+  it('reads only each bucket’s partition chunks sequentially and coalesces boundary chunks concurrently', async () => {
+    const records = Array.from({ length: 6000 }, (_, i) => ({
+      kind: 'cask',
+      token: `app-${i}`,
+      updatedAt: '2026-10-01T00:00:00Z',
+      notesCount: 5,
+      locales: LOCALES.map(locale => ({ locale, lastmod: '2026-10-01T00:00:00Z' }))
+    }));
+    const { index, bucket, storage } = await setup(records, false);
+    await index();
+
+    let sequentialChunkReads = 0;
+    const read = storage.getItem.bind(storage);
+    const spy = vi.spyOn(storage, 'getItem').mockImplementation((async (key, options) => {
+      if (key.startsWith('sitemap-package-snapshots-v2:apps:')) sequentialChunkReads += 1;
+      return read(key, options);
+    }) as typeof storage.getItem);
+
+    for (const name of appBuckets) {
+      await bucket(name);
+    }
+    // Without bucket indexing, 8 sequential buckets read all 12 chunks each (96 chunk deserializations).
+    // With bucket-sorted chunk indices, each bucket reads only its 1–2 chunks (<= 20 total).
+    expect(sequentialChunkReads).toBeLessThanOrEqual(20);
+
+    let concurrentChunkReads = 0;
+    let concurrentManifestReads = 0;
+    spy.mockImplementation((async (key, options) => {
+      if (key.startsWith('sitemap-package-snapshots-v2:apps:')) concurrentChunkReads += 1;
+      if (key.includes('manifest') && key.endsWith(':apps')) concurrentManifestReads += 1;
+      await setImmediate();
+      return read(key, options);
+    }) as typeof storage.getItem);
+
+    const urls = (await Promise.all(appBuckets.map(name => bucket(name)))).flat();
+    expect(urls).toHaveLength(6000 * LOCALES.length);
+    expect(concurrentManifestReads).toBe(1);
+    expect(concurrentChunkReads).toBeLessThanOrEqual(20);
+  });
+
   it('stores catalogs with every page decided in every language below the limit and lists what they allow', async () => {
     // Production records carry a full decision per page and language (about 8.7 KB each), so a page of
     // 500 is several times the cache's entry limit, which silently drops what is larger.

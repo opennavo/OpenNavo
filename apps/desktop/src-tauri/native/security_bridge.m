@@ -61,11 +61,17 @@ static bool terminal(NSString *bundle) {
 static char *pasteBytes(NSString *text, size_t *length, bool *tooLong) {
     *length=0; *tooLong=false;
     if(!text) return NULL;
-    char *bytes=malloc(MAX_PASTE_BYTES+1);
+    if(text.length==0) {
+        char *empty=malloc(1);
+        if(empty) empty[0]=0;
+        return empty;
+    }
+    NSUInteger est=[text maximumLengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    size_t cap=(est==0 || est>MAX_PASTE_BYTES) ? MAX_PASTE_BYTES : (size_t)est;
+    char *bytes=malloc(cap+1);
     if(!bytes) return NULL;
-    if(text.length==0) { bytes[0]=0; return bytes; }
     NSUInteger used=0; NSRange remaining=NSMakeRange(0,text.length);
-    BOOL ok=[text getBytes:bytes maxLength:MAX_PASTE_BYTES usedLength:&used
+    BOOL ok=[text getBytes:bytes maxLength:cap usedLength:&used
                  encoding:NSUTF8StringEncoding options:NSStringEncodingConversionAllowLossy
                  range:NSMakeRange(0,text.length) remainingRange:&remaining];
     *length=used;

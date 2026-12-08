@@ -44,7 +44,7 @@ const navigationCleanups: (() => void)[] = [
   startExternalLinks(),
   () => window.removeEventListener(EXTERNAL_LINK_REJECTED, rejectedExternalLink)
 ];
-await subscriptions.start('locale', async register => {
+const localeReady = subscriptions.start('locale', async register => {
   await register(startAppLocale());
 });
 if (import.meta.hot) {
@@ -59,33 +59,39 @@ if (location.hash.startsWith('#/tray-monitor')) {
   bareWindow = true;
   document.documentElement.dataset.opennavoWindow = 'tray-monitor';
   // Monitoring popover shared by every monitoring menu bar item: monitoring and fan state only (monitor proposal §12).
-  await startMonitorPopoverState();
+  await Promise.all([localeReady, startMonitorPopoverState()]);
 } else if (location.hash.startsWith('#/tray')) {
   bareWindow = true;
   document.documentElement.dataset.opennavoWindow = 'tray';
   // Menu-bar popover: read only state allowed by the tray capability (06 §4.2, §14).
-  await startTrayState();
+  await Promise.all([localeReady, startTrayState()]);
 } else if (location.hash.startsWith('#/firewall-alert')) {
   bareWindow = true;
   document.documentElement.dataset.opennavoWindow = 'firewall-alert';
   // Firewall question window: only the waiting connections and the answer (firewall plan §4.4).
-  await startFirewallAlertState();
+  await Promise.all([localeReady, startFirewallAlertState()]);
 } else if (location.hash.startsWith('#/mcp-confirm')) {
   bareWindow = true;
   // Local MCP confirmation window: its own prompt and answer only (mcp-confirm capability), no app state.
   document.documentElement.dataset.opennavoWindow = 'mcp-confirm';
+  await localeReady;
 } else if (location.hash.startsWith('#/permission-guide')) {
   bareWindow = true;
   document.documentElement.dataset.opennavoWindow = 'guide';
   // Permission guidance overlay: read only permissions and language allowed by the guide capability (06 §12.7, §14).
-  await startGuideState();
+  await Promise.all([localeReady, startGuideState()]);
 } else {
-  // Subscribe to Rust events and load local state before mounting; subscribe to deep links alongside local state to receive buffered cold-start links.
+  // Subscribe to Rust events, prewarm AppShell, and load local state in parallel with locale initialization.
+  const shellReady = import('./layouts/AppShell.vue');
   const localState = startLocalState();
-  await subscriptions.start('deepLinks', async register => {
-    await register(startDeepLinks(router, localState));
-  });
-  await localState;
+  await Promise.all([
+    localeReady,
+    shellReady,
+    subscriptions.start('deepLinks', async register => {
+      await register(startDeepLinks(router, localState));
+    }),
+    localState
+  ]);
   // Keep navigation on Welcome until onboarding completes, then replay deferred deep links.
   navigationCleanups.push(
     router.beforeEach(to => {

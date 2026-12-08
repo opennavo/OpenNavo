@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"encoding/json"
 	"strconv"
 	"time"
@@ -10,11 +9,7 @@ import (
 	"github.com/opennavo/opennavo/server/internal/facts"
 )
 
-func (s *PublicService) priceFacts(ctx context.Context, d *publicapi.PackageDetail, id int64, now time.Time) ([]facts.PriceFact, error) {
-	records, err := s.Store.FactRecords(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+func priceFactsFromRecords(d *publicapi.PackageDetail, records []facts.Record, now time.Time) []facts.PriceFact {
 	out := []facts.PriceFact{}
 	for _, r := range records {
 		if r.Kind != "price" {
@@ -58,7 +53,7 @@ func (s *PublicService) priceFacts(ctx context.Context, d *publicapi.PackageDeta
 		value := facts.PriceObservation{Region: p.Region, Edition: "App Store", Period: "unknown", Usage: "unknown", DownloadFree: p.Price == 0, Amount: &amount, Currency: &p.Currency, PurchaseURL: p.Url, Channel: "app_store"}
 		out = append(out, facts.PriceFact{PriceObservation: value, Evidence: facts.NewProof(p.Url, p.CheckedAt, 24*time.Hour, "verified", now)})
 	}
-	return out, nil
+	return out
 }
 
 // refreshFacts runs after the cache lookup, including cache hits. Crossing an expiry boundary

@@ -352,6 +352,73 @@ describe('OnTable', () => {
     const spacer = wrapper.findAll('tbody tr[aria-hidden="true"] td')[0];
     expect(spacer?.attributes('style')).toContain(`height: ${(300 - 10) * 44}px`);
   });
+
+  it('Virtualizes >200 rows against an ancestor scroll container when height is omitted and memoizes row/cell callbacks', async () => {
+    const many = Array.from({ length: 500 }, (_, index) => ({
+      token: `pkg-${index}`,
+      name: `pkg ${index}`,
+      version: '1.0',
+      size: index
+    }));
+    const host = document.createElement('div');
+    host.style.overflowY = 'auto';
+    Object.defineProperty(host, 'clientHeight', { configurable: true, value: 440 });
+    document.body.append(host);
+
+    let dimmedCalls = 0;
+    let cellCalls = 0;
+    const wrapper = mount(OnTable<Pkg>, {
+      attachTo: host,
+      props: {
+        columns,
+        rows: many,
+        rowKey: (row: Pkg) => row.token,
+        dimmed: (row: Pkg) => {
+          dimmedCalls += 1;
+          return Boolean(row.dependency);
+        },
+        cellValue: (row: Pkg, key: string) => {
+          cellCalls += 1;
+          return (row as unknown as Record<string, unknown>)[key];
+        }
+      }
+    });
+    await wrapper.vm.$nextTick();
+
+    const dataRows = () => wrapper.findAll('tbody tr').filter(row => row.attributes('aria-hidden') === undefined);
+    const initialCount = dataRows().length;
+    expect(initialCount).toBeGreaterThan(0);
+    expect(initialCount).toBeLessThan(40);
+    // Once per visible row (after mount switches to virtualized range), never once per cell.
+    dimmedCalls = 0;
+    cellCalls = 0;
+    host.scrollTop = 44 * 250;
+    host.dispatchEvent(new Event('scroll'));
+    await wrapper.vm.$nextTick();
+
+    const afterScrollCount = dataRows().length;
+    expect(dataRows().some(row => row.text().includes('pkg 250'))).toBe(true);
+    expect(dimmedCalls).toBe(afterScrollCount);
+    expect(cellCalls).toBe(afterScrollCount * columns.length);
+
+    // Shrinking rows while scrolled past the new bottom clamps range so visible rows never collapse empty.
+    host.scrollTop = 44 * 310;
+    host.dispatchEvent(new Event('scroll'));
+    await wrapper.vm.$nextTick();
+    await wrapper.setProps({ rows: many.slice(0, 220) });
+    await wrapper.vm.$nextTick();
+    expect(dataRows().length).toBeGreaterThan(0);
+    expect(dataRows().some(row => row.text().includes('pkg 219'))).toBe(true);
+
+    wrapper.unmount();
+    host.remove();
+
+    // Non-virtualized tables (<= 200 rows) apply content-visibility row class.
+    const small = mount(OnTable<Pkg>, {
+      props: { columns, rows, rowKey: (row: Pkg) => row.token }
+    });
+    expect(small.get('tbody tr').classes()).toContain('on-table-row-static');
+  });
 });
 
 // These interaction fixtures explicitly exercise the Chinese UI.

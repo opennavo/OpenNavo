@@ -24,9 +24,11 @@ export interface OnVersionEntryProps {
   headingLevel?: 2 | 3 | 4;
   /** Web (F6): copy for the version's macOS compatibility row, "unknown" without data; no row when omitted. */
   compatibilityLabels?: OnVersionCompatibilityLabels;
+  /** Defer rendering the markdown slot in initially collapsed entries until expanded. */
+  lazyMarkdown?: boolean;
 }
 
-const props = withDefaults(defineProps<OnVersionEntryProps>(), { headingLevel: 3 });
+const props = withDefaults(defineProps<OnVersionEntryProps>(), { headingLevel: 3, lazyMarkdown: false });
 
 const emit = defineEmits<{
   /** Update to this version click. */
@@ -58,13 +60,16 @@ function validDate(value: string | null | undefined): string | null {
 // when a host does not handle the toggle event (and the page still works before hydration or without JS).
 const details = ref<HTMLDetailsElement>();
 const open = ref(!props.collapsed);
+const detailsOpened = ref(!props.collapsed);
 watch(
   () => props.collapsed,
   value => {
     open.value = !value;
+    if (!value) detailsOpened.value = true;
   }
 );
 const isCollapsed = computed(() => !open.value);
+const renderMarkdownSlot = computed(() => !props.lazyMarkdown || detailsOpened.value || open.value || !props.collapsed);
 // As before, only collapsed entries and entries the timeline collapsed first can be toggled.
 const toggleable = computed(() => isCollapsed.value || props.collapsible);
 
@@ -74,6 +79,7 @@ function onSummaryClick(event: MouseEvent) {
 
 function onToggle() {
   const next = details.value?.open ?? open.value;
+  if (next) detailsOpened.value = true;
   // A toggle event also fires when the collapsed prop changes the open attribute; only report user toggles.
   if (next === open.value) return;
   open.value = next;
@@ -156,7 +162,7 @@ const fullVersion = computed(() => (props.entry.build ? props.entry.version : un
       @click="emit('update')"
       >{{ text.updateTo }}</OnButton
     >
-    <details ref="details" :open="open" @toggle="onToggle">
+    <details ref="details" class="on-version-entry__details" :open="open" @toggle="onToggle">
       <summary
         class="on-version-entry__summary group flex w-full items-center rounded-tiny outline-none focus-visible:shadow-focus-ring"
         :class="[
@@ -189,76 +195,82 @@ const fullVersion = computed(() => (props.entry.build ? props.entry.version : un
           <OnIcon :name="isCollapsed ? 'lucide:chevron-down' : 'lucide:chevron-up'" :size="14" />
         </span>
       </summary>
-      <p
-        v-if="sources.length"
-        class="m-0 mt-8px flex flex-wrap items-center gap-x-16px gap-y-4px text-12.5px text-ink-tertiary"
-      >
-        <span v-for="item in sources" :key="item.key" class="flex items-center gap-6px">
-          <span
-            class="on-version-entry__source-dot"
-            :class="`on-version-entry__source-dot--${item.tone}`"
-            aria-hidden="true"
-          ></span>
-          <a
-            v-if="item.href"
-            :href="item.href"
-            target="_blank"
-            rel="noopener noreferrer nofollow"
-            class="text-ink-tertiary no-underline hover:text-ink-secondary hover:underline"
-            @click="event => emit('openSource', event)"
-          >
-            {{ item.label }} <time v-if="item.at" :datetime="item.at">{{ stamp(item.at) }}</time>
-          </a>
-          <span v-else
-            >{{ item.label }} <time v-if="item.at" :datetime="item.at">{{ stamp(item.at) }}</time></span
-          >
-        </span>
-      </p>
-      <p
-        v-if="compatibility && compatibilityLabels"
-        class="on-version-entry__compatibility m-0 mt-6px flex flex-wrap gap-x-8px gap-y-2px text-12.5px text-ink-tertiary"
-      >
-        <span class="text-ink-secondary">{{ compatibilityLabels.title }}</span>
-        <span>{{ compatibility }}</span>
-      </p>
-
-      <div v-if="!entry.hasNotes" class="mt-12px flex flex-wrap items-center gap-12px text-13px text-ink-tertiary">
-        <span>{{ text.noNotes }}</span>
-      </div>
-      <div v-else :lang="bodyLang">
-        <p v-if="titleDetail" class="m-0 mt-12px text-14px font-semibold text-ink-primary">{{ titleDetail }}</p>
-        <p v-if="entry.summary" class="m-0 mt-12px whitespace-pre-line text-13px leading-[1.5] text-ink-secondary">
-          {{ entry.summary }}
+      <div class="on-version-entry__body">
+        <p
+          v-if="sources.length"
+          class="m-0 mt-8px flex flex-wrap items-center gap-x-16px gap-y-4px text-12.5px text-ink-tertiary"
+        >
+          <span v-for="item in sources" :key="item.key" class="flex items-center gap-6px">
+            <span
+              class="on-version-entry__source-dot"
+              :class="`on-version-entry__source-dot--${item.tone}`"
+              aria-hidden="true"
+            ></span>
+            <a
+              v-if="item.href"
+              :href="item.href"
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              class="text-ink-tertiary no-underline hover:text-ink-secondary hover:underline"
+              @click="event => emit('openSource', event)"
+            >
+              {{ item.label }} <time v-if="item.at" :datetime="item.at">{{ stamp(item.at) }}</time>
+            </a>
+            <span v-else
+              >{{ item.label }} <time v-if="item.at" :datetime="item.at">{{ stamp(item.at) }}</time></span
+            >
+          </span>
         </p>
-        <dl v-if="sections.length" class="m-0 mt-14px grid grid-cols-[76px_minmax(0,1fr)] gap-x-24px gap-y-10px">
-          <template v-for="section in sections" :key="section.area">
-            <dt class="pt-1px text-12px leading-[1.6] text-ink-tertiary">{{ section.area }}</dt>
-            <dd class="m-0 flex flex-col gap-4px text-13px leading-[1.5] text-ink-secondary">
-              <span v-for="(item, index) in section.items" :key="index">
-                <template v-for="(segment, part) in item" :key="part">
-                  <strong v-if="segment.type === 'strong'" class="font-600 text-ink-primary">{{ segment.text }}</strong>
-                  <code v-else-if="segment.type === 'code'" class="on-version-entry__code"
-                    ><OnCodeText :text="segment.text"
-                  /></code>
-                  <template v-else>{{ segment.text }}</template>
-                </template>
-              </span>
-            </dd>
-          </template>
-        </dl>
-        <div v-else-if="entry.bodyMarkdown" class="mt-12px">
-          <slot name="markdown" :source="entry.bodyMarkdown">
-            <p v-if="!entry.summary" class="m-0 text-13px leading-[1.5] text-ink-secondary">{{ entry.bodyMarkdown }}</p>
-          </slot>
-        </div>
-      </div>
+        <p
+          v-if="compatibility && compatibilityLabels"
+          class="on-version-entry__compatibility m-0 mt-6px flex flex-wrap gap-x-8px gap-y-2px text-12.5px text-ink-tertiary"
+        >
+          <span class="text-ink-secondary">{{ compatibilityLabels.title }}</span>
+          <span>{{ compatibility }}</span>
+        </p>
 
-      <div
-        v-if="$slots.local"
-        class="on-version-entry__local mt-14px flex items-center gap-8px rounded-default px-14px py-10px text-13px text-ink-secondary"
-      >
-        <OnIcon name="lucide:rotate-ccw-clock" :size="15" class="shrink-0 text-status-success" />
-        <slot name="local" />
+        <div v-if="!entry.hasNotes" class="mt-12px flex flex-wrap items-center gap-12px text-13px text-ink-tertiary">
+          <span>{{ text.noNotes }}</span>
+        </div>
+        <div v-else :lang="bodyLang">
+          <p v-if="titleDetail" class="m-0 mt-12px text-14px font-semibold text-ink-primary">{{ titleDetail }}</p>
+          <p v-if="entry.summary" class="m-0 mt-12px whitespace-pre-line text-13px leading-[1.5] text-ink-secondary">
+            {{ entry.summary }}
+          </p>
+          <dl v-if="sections.length" class="m-0 mt-14px grid grid-cols-[76px_minmax(0,1fr)] gap-x-24px gap-y-10px">
+            <template v-for="section in sections" :key="section.area">
+              <dt class="pt-1px text-12px leading-[1.6] text-ink-tertiary">{{ section.area }}</dt>
+              <dd class="m-0 flex flex-col gap-4px text-13px leading-[1.5] text-ink-secondary">
+                <span v-for="(item, index) in section.items" :key="index">
+                  <template v-for="(segment, part) in item" :key="part">
+                    <strong v-if="segment.type === 'strong'" class="font-600 text-ink-primary">{{
+                      segment.text
+                    }}</strong>
+                    <code v-else-if="segment.type === 'code'" class="on-version-entry__code"
+                      ><OnCodeText :text="segment.text"
+                    /></code>
+                    <template v-else>{{ segment.text }}</template>
+                  </template>
+                </span>
+              </dd>
+            </template>
+          </dl>
+          <div v-else-if="entry.bodyMarkdown && renderMarkdownSlot" class="mt-12px">
+            <slot name="markdown" :source="entry.bodyMarkdown">
+              <p v-if="!entry.summary" class="m-0 text-13px leading-[1.5] text-ink-secondary">
+                {{ entry.bodyMarkdown }}
+              </p>
+            </slot>
+          </div>
+        </div>
+
+        <div
+          v-if="$slots.local"
+          class="on-version-entry__local mt-14px flex items-center gap-8px rounded-default px-14px py-10px text-13px text-ink-secondary"
+        >
+          <OnIcon name="lucide:rotate-ccw-clock" :size="15" class="shrink-0 text-status-success" />
+          <slot name="local" />
+        </div>
       </div>
     </details>
   </article>
@@ -272,6 +284,11 @@ const fullVersion = computed(() => (props.entry.build ? props.entry.version : un
 
 .on-version-entry__summary::-webkit-details-marker {
   display: none;
+}
+
+.on-version-entry__details:not([open]) > .on-version-entry__body {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 
 .on-version-entry--latest {

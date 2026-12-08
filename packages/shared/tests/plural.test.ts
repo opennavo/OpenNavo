@@ -44,4 +44,24 @@ describe('Supports plural forms in all six languages', () => {
     expect(selectPlural('one|few|many|other', 5, 'ru-RU')).toBe('many');
     expect(selectPlural('one|few|many|other', 1.5, 'ru-RU')).toBe('other');
   });
+
+  it('Caches Intl.PluralRules instances per locale across repeated lookups', () => {
+    const RealPluralRules = Intl.PluralRules;
+    let instantiations = 0;
+    const TrackedPluralRules = new Proxy(RealPluralRules, {
+      construct(target, args, newTarget) {
+        instantiations += 1;
+        return Reflect.construct(target, args, newTarget);
+      }
+    });
+    Object.defineProperty(Intl, 'PluralRules', { value: TrackedPluralRules, configurable: true, writable: true });
+    try {
+      for (let index = 0; index < 100; index += 1) {
+        expect(pluralIndex(index, 'de-DE')).toBe(index === 1 ? 0 : 1);
+      }
+      expect(instantiations).toBeLessThanOrEqual(1);
+    } finally {
+      Object.defineProperty(Intl, 'PluralRules', { value: RealPluralRules, configurable: true, writable: true });
+    }
+  });
 });

@@ -24,10 +24,10 @@ const localApps = useLocalAppsStore();
 const { localApp } = usePackageIdentity();
 
 const format = (bytes: number) => formatBytes(bytes, { locale: appLocale.value });
+const expandedSet = computed(() => new Set(store.expanded));
 const items = computed(() => props.category.groups.flatMap(group => group.items));
 const state = computed(() => store.categoryState(props.category));
-const open = computed(() => store.expanded.includes(props.category.key));
-const groupOpen = (group: CleanupGroup) => store.expanded.includes(groupKey(props.category.key, group));
+const open = computed(() => expandedSet.value.has(props.category.key));
 const chosenBytes = computed(() =>
   items.value.filter(item => store.isChecked(item)).reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0)
 );
@@ -96,8 +96,8 @@ function icon(group: Pick<CleanupGroup, 'appId' | 'bundleId' | 'title'> & { id?:
   };
 }
 /** Name what holds a skipped group ("go 正在运行") when Rust reports the processes. */
-const names = (processes: string[]) =>
-  new Intl.ListFormat(appLocale.value, { type: 'conjunction', style: 'narrow' }).format(processes);
+const listFormatter = computed(() => new Intl.ListFormat(appLocale.value, { type: 'conjunction', style: 'narrow' }));
+const names = (processes: string[]) => listFormatter.value.format(processes);
 function skipReason(group: SkippedGroup) {
   if (group.reason === 'too_many')
     return t('cleanup.skipReasons.too_many', { count: group.count }, { plural: group.count });
@@ -148,6 +148,25 @@ function subtitle(group: CleanupGroup) {
     warn: false
   };
 }
+const groupViews = computed(() => {
+  if (!open.value) return [];
+  const exp = expandedSet.value;
+  return props.category.groups.map(group => {
+    const key = groupKey(props.category.key, group);
+    const gTitle = title(group);
+    return {
+      group,
+      key,
+      title: gTitle,
+      state: store.groupState(group),
+      isOpen: exp.has(key),
+      icon: icon({ ...group, title: gTitle }),
+      subtitle: subtitle(group),
+      size: groupSize(group)
+    };
+  });
+});
+
 const entry = (group: CleanupGroup, item: CleanupGroup['items'][number]): CleanupEntry => ({
   category: props.category,
   group,
@@ -205,51 +224,51 @@ const entry = (group: CleanupGroup, item: CleanupGroup['items'][number]): Cleanu
 
     <div v-if="open" class="border-t border-t-solid border-line-subtle bg-surface-inset">
       <div
-        v-for="group in category.groups"
-        :key="group.id"
+        v-for="gv in groupViews"
+        :key="gv.group.id"
         class="[&+&]:border-t [&+&]:border-t-solid [&+&]:border-line-subtle"
       >
         <div class="flex min-h-42px items-center gap-12px py-6px pl-44px pr-14px">
           <OnCheckbox
-            :model-value="store.groupState(group) === 'on'"
-            :indeterminate="store.groupState(group) === 'ind'"
-            :aria-label="title(group)"
-            @update:model-value="value => store.setGroup(group, value)"
+            :model-value="gv.state === 'on'"
+            :indeterminate="gv.state === 'ind'"
+            :aria-label="gv.title"
+            @update:model-value="value => store.setGroup(gv.group, value)"
           />
           <button
             type="button"
             class="m-0 flex min-w-0 flex-1 cursor-pointer items-center gap-12px border-none bg-transparent p-0 text-left outline-none focus-visible:shadow-focus-ring"
-            :aria-expanded="groupOpen(group)"
-            @click="store.toggleExpanded(groupKey(category.key, group))"
+            :aria-expanded="gv.isOpen"
+            @click="store.toggleExpanded(gv.key)"
           >
-            <OnAppIcon v-bind="icon({ ...group, title: title(group) })" :size="24" />
+            <OnAppIcon v-bind="gv.icon" :size="24" />
             <span class="min-w-0 flex-1">
-              <span class="block truncate text-12.5px font-600 text-ink-primary">{{ title(group) }}</span>
+              <span class="block truncate text-12.5px font-600 text-ink-primary">{{ gv.title }}</span>
               <span
-                v-if="subtitle(group).text"
+                v-if="gv.subtitle.text"
                 class="block truncate text-11.5px"
-                :class="subtitle(group).warn ? 'text-status-danger' : 'text-ink-tertiary'"
-                >{{ subtitle(group).text }}</span
+                :class="gv.subtitle.warn ? 'text-status-danger' : 'text-ink-tertiary'"
+                >{{ gv.subtitle.text }}</span
               >
             </span>
-            <span class="shrink-0 text-12px tabular-nums text-ink-secondary">{{ groupSize(group) }}</span>
+            <span class="shrink-0 text-12px tabular-nums text-ink-secondary">{{ gv.size }}</span>
             <OnIcon
               name="chevron-down"
               :size="15"
               class="shrink-0 text-ink-tertiary transition-transform duration-fast"
-              :class="groupOpen(group) ? '' : '-rotate-90'"
+              :class="gv.isOpen ? '' : '-rotate-90'"
             />
           </button>
         </div>
-        <template v-if="groupOpen(group)">
+        <template v-if="gv.isOpen">
           <CleanupItemRow
-            v-for="item in group.items"
+            v-for="item in gv.group.items"
             :key="item.id"
             :item="item"
             :checked="store.isChecked(item)"
             @toggle="value => store.setItem(item.id, value)"
-            @reveal="emit('reveal', entry(group, item))"
-            @protect="emit('protect', entry(group, item))"
+            @reveal="emit('reveal', entry(gv.group, item))"
+            @protect="emit('protect', entry(gv.group, item))"
           />
         </template>
       </div>

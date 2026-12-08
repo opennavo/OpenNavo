@@ -58,6 +58,15 @@ async def test_http_auth_health_and_protocol(backend: Backend) -> None:
             assert result.status_code == 200
             assert "packages_search" in result.text and "package_set_text" not in result.text
 
+            # With TTL disabled, GatewayVerifier and PermissionMiddleware must still share
+            # the verified identity for the HTTP request instead of introspecting twice.
+            backend.auth.ttl = 0
+            backend.auth.cache.clear()
+            backend.calls.clear()
+            second = await client.post("/mcp", json=request, headers=headers)
+            assert second.status_code == 200
+            assert [op for op, _ in backend.calls] == ["introspectAgentToken"]
+
 
 def test_stdio_requires_token_and_never_uses_http_fallback() -> None:
     settings = Settings.model_validate(

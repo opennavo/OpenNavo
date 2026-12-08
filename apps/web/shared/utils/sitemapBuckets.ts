@@ -5,10 +5,14 @@ export const SITEMAP_BUCKET_COUNT = 8;
 export const PACKAGE_SITEMAP_GROUPS = ['apps', 'fonts', 'versions'] as const;
 export type PackageSitemapGroup = (typeof PACKAGE_SITEMAP_GROUPS)[number];
 
-export function packageSitemapName(group: PackageSitemapGroup, token: string) {
+export function packageSitemapBucket(token: string): number {
   let hash = 2166136261;
   for (const char of token) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
-  return `${group}-bucket-${(hash >>> 0) % SITEMAP_BUCKET_COUNT}`;
+  return (hash >>> 0) % SITEMAP_BUCKET_COUNT;
+}
+
+export function packageSitemapName(group: PackageSitemapGroup, token: string) {
+  return `${group}-bucket-${packageSitemapBucket(token)}`;
 }
 
 /**
@@ -63,3 +67,9 @@ export const packageSitemaps = Object.fromEntries(
     ])
   )
 );
+
+export function sitemapBucketIndex(sitemapName: string): number | undefined {
+  if (!Object.hasOwn(packageSitemaps, sitemapName)) return undefined;
+  const index = Number(sitemapName.split('-').at(-1));
+  return Number.isInteger(index) && index >= 0 && index < SITEMAP_BUCKET_COUNT ? index : undefined;
+}

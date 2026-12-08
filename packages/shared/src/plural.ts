@@ -1,10 +1,14 @@
+import { cached } from './cache';
 import { SITE_LOCALES, LOCALE_METADATA } from './locales.gen';
 import type { SiteLocaleCode } from './locales.gen';
+
+const MAX_PLURAL_CACHE = 32;
+const pluralFormatters = new Map<SiteLocaleCode, Intl.PluralRules>();
 
 /** Category order comes from the manifest; use other for undeclared CLDR categories. */
 export function pluralIndex(count: number, locale: SiteLocaleCode): number {
   const categories: readonly string[] = LOCALE_METADATA[locale].pluralCategories;
-  const category = new Intl.PluralRules(locale).select(count);
+  const category = cached(pluralFormatters, MAX_PLURAL_CACHE, locale, () => new Intl.PluralRules(locale)).select(count);
   const index = categories.indexOf(category);
   return index < 0 ? categories.indexOf('other') : index;
 }

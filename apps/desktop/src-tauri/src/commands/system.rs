@@ -54,3 +54,29 @@ pub fn app_cancel_quit(app: tauri::AppHandle) {
         lifecycle.cancel();
     }
 }
+
+#[tauri::command]
+#[specta::specta]
+pub async fn tray_open_in_main(
+    app: tauri::AppHandle,
+    route: String,
+    targets: Option<Vec<TaskTarget>>,
+) -> Result<(), AppError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let ui = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = sender.send(crate::tray::open_main(&ui, &route, targets));
+    })
+    .map_err(|_| AppError::new("E_UNKNOWN", "tray_main_thread"))?;
+    let outcome = receiver
+        .await
+        .map_err(|_| AppError::new("E_UNKNOWN", "tray_main_thread"))?;
+    if let Err(error) = &outcome {
+        log::warn!(
+            "Could not open the main window from the tray popover: {} ({})",
+            error.code,
+            error.message
+        );
+    }
+    outcome
+}

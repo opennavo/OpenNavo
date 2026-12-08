@@ -19,14 +19,14 @@ func (s *Store) QueueTranslationInvalidation(ctx context.Context, ref content.Re
 		return nil
 	case "package":
 		query = "SELECT kind,token FROM packages WHERE id=?"
-		patterns = append(patterns, "c:home:*", "c:rank:*", "c:sug:*", BrowseRefreshPattern)
+		patterns = append(patterns, cache.PackageListPattern, "c:home:*", "c:rank:*", "c:sug:*", BrowseRefreshPattern)
 	case "release":
 		query = "SELECT p.kind,p.token FROM packages p JOIN releases r ON r.package_id=p.id WHERE r.id=?"
 	case "screenshot":
 		query = "SELECT p.kind,p.token FROM packages p JOIN package_screenshots r ON r.package_id=p.id WHERE r.id=?"
 	case "category":
 		query = "SELECT p.kind,p.token FROM packages p JOIN package_categories r ON r.package_id=p.id WHERE r.category_id=?"
-		patterns = append(patterns, "c:cat:*", "c:home:*", "c:rank:*")
+		patterns = append(patterns, "c:cat:*", cache.PackageListPattern, "c:home:*", "c:rank:*")
 	case "feature":
 		patterns = append(patterns, "c:home:*")
 	case "desktop_release", "mirror", "announcement":

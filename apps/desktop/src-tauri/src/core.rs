@@ -423,10 +423,14 @@ impl DesktopCore {
         if self.library_generation.load(Ordering::Acquire) != generation {
             return Ok(());
         }
+        let by_key: std::collections::HashMap<(Kind, &str), &InstalledItem> = items
+            .iter()
+            .map(|i| ((i.kind, i.install_token()), i))
+            .collect();
         for current in library.iter_mut() {
-            if let Some(item) = items
-                .iter()
-                .find(|i| i.kind == current.kind && i.install_token() == current.install_token())
+            if let Some(item) = by_key
+                .get(&(current.kind, current.install_token()))
+                .copied()
             {
                 current.size_bytes = item.size_bytes;
                 current.icon_path = item.icon_path.clone();
@@ -459,10 +463,16 @@ impl DesktopCore {
                     core.current_settings()?.locale,
                 )?;
                 let mut cached = core.library.write().map_err(poisoned)?;
+                let by_key: std::collections::HashMap<(Kind, &str), &InstalledItem> = scan
+                    .items
+                    .iter()
+                    .map(|i| ((i.kind, i.install_token()), i))
+                    .collect();
                 for current in cached.iter_mut() {
-                    if let Some(item) = scan.items.iter().find(|i| {
-                        i.kind == current.kind && i.install_token() == current.install_token()
-                    }) {
+                    if let Some(item) = by_key
+                        .get(&(current.kind, current.install_token()))
+                        .copied()
+                    {
                         current.token = item.token.clone();
                         current.name = item.name.clone();
                         current.latest_version = item.latest_version.clone();

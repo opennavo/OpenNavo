@@ -222,6 +222,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
             commands::system::system_open_privacy,
             commands::system::app_quit,
             commands::system::app_cancel_quit,
+            commands::system::tray_open_in_main,
             commands::permissions::permissions_get,
             commands::permissions::permission_settings_open,
             commands::permissions::permission_guide_open,
@@ -419,15 +420,25 @@ pub fn run() {
     });
     let builder = builder
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && !deeplink::take_reclaiming_main_destroy()
+            {
                 cancel_webview_confirmations(window.app_handle());
             }
             if matches!(event, tauri::WindowEvent::Focused(true)) {
                 if let Some(sampler) =
                     window.try_state::<std::sync::Arc<monitor::sampler::Sampler>>()
                 {
-                    sampler
-                        .set_window_visible(window.label(), window.is_visible().unwrap_or(false));
+                    let visible = if window.label() == "main" {
+                        window
+                            .app_handle()
+                            .get_webview_window("main")
+                            .is_some_and(|w| monitor::window_on_screen(&w))
+                    } else {
+                        window.is_visible().unwrap_or(false)
+                    };
+                    sampler.set_window_visible(window.label(), visible);
                 }
                 commands::settings::refresh_system(window.app_handle());
             }
@@ -447,11 +458,18 @@ pub fn run() {
                     .unwrap_or(lifecycle::CloseAction::Hide);
                 match action {
                     lifecycle::CloseAction::Hide => {
-                        if window.hide().is_ok()
-                            && let Some(sampler) =
+                        let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
+                            window.app_handle(),
+                            tauri_plugin_window_state::StateFlags::SIZE
+                                | tauri_plugin_window_state::StateFlags::POSITION,
+                        );
+                        if window.hide().is_ok() {
+                            if let Some(sampler) =
                                 window.try_state::<std::sync::Arc<monitor::sampler::Sampler>>()
-                        {
-                            sampler.set_window_visible(window.label(), false);
+                            {
+                                sampler.set_window_visible(window.label(), false);
+                            }
+                            deeplink::schedule_main_reclaim(window.app_handle());
                         }
                     }
                     lifecycle::CloseAction::RequestExit => window.app_handle().exit(0),

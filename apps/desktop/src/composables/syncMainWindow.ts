@@ -8,10 +8,14 @@ export async function syncMainWindow(welcome: boolean) {
   if (!isTauri() || welcomeMode === welcome) return;
   const window = getCurrentWindow();
   if (window.label !== 'main') return;
-  const monitor = (await currentMonitor()) ?? (await primaryMonitor());
-  const scale = await window.scaleFactor();
-  const inner = (await window.innerSize()).toLogical(scale);
-  const outer = (await window.outerSize()).toLogical(scale);
+  const [monitor, scale, rawInner, rawOuter] = await Promise.all([
+    currentMonitor().then(found => found ?? primaryMonitor()),
+    window.scaleFactor(),
+    window.innerSize(),
+    window.outerSize()
+  ]);
+  const inner = rawInner.toLogical(scale);
+  const outer = rawOuter.toLogical(scale);
   const area = monitor?.workArea.size.toLogical(monitor.scaleFactor);
   const origin = monitor?.workArea.position.toLogical(monitor.scaleFactor);
   const frameWidth = Math.max(0, outer.width - inner.width);

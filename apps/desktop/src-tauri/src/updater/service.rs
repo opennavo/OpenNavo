@@ -804,22 +804,26 @@ impl Service {
         }
         if let Some(bundle) = &app.bundle_id {
             let matched = self.database.with(|c| {
-                let mut stmt =
-                    c.prepare("SELECT data FROM catalog_items WHERE kind IN ('cask','link')")?;
-                let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows
-                    .into_iter()
-                    .filter_map(|s| serde_json::from_str::<CatalogItem>(&s).ok())
-                    .find(|i| {
-                        i.bundle_ids
-                            .as_ref()
-                            .is_some_and(|ids| ids.contains(bundle))
-                    }))
+                let mut stmt = c.prepare_cached(
+                    "SELECT kind, token FROM catalog_items WHERE kind IN ('cask','link') AND EXISTS(SELECT 1 FROM json_each(catalog_items.data, '$.bundleIds') j WHERE j.value = ?1) LIMIT 1",
+                )?;
+                Ok(stmt
+                    .query_row([bundle], |r| {
+                        let kind_raw: String = r.get(0)?;
+                        let token: String = r.get(1)?;
+                        Ok((
+                            if kind_raw == "link" {
+                                Kind::Link
+                            } else {
+                                Kind::Cask
+                            },
+                            token,
+                        ))
+                    })
+                    .optional()?)
             })?;
-            if let Some(item) = matched {
-                return Ok((item.kind, item.token));
+            if let Some(found) = matched {
+                return Ok(found);
             }
         }
         Ok((Kind::Cask, String::new()))
@@ -976,13 +980,29 @@ fn parse_rules(data: &[u8]) -> Result<Vec<FeedRule>, AppError> {
     }
     Ok(rules.items)
 }
+type FeedRulesCache = Option<(String, Vec<FeedRule>)>;
+
 pub fn cached_rules(db: &Database) -> Vec<FeedRule> {
-    db.meta("update_feed_rules")
+    static PARSED_CACHE: std::sync::OnceLock<std::sync::Mutex<FeedRulesCache>> =
+        std::sync::OnceLock::new();
+    let Some(raw) = db.meta("update_feed_rules").ok().flatten() else {
+        return Vec::new();
+    };
+    let cache = PARSED_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_raw, rules)) = guard.as_ref()
+        && *cached_raw == raw
+    {
+        return rules.clone();
+    }
+    let parsed = serde_json::from_str::<CachedFeed>(&raw)
         .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<CachedFeed>(&s).ok())
         .and_then(|s| parse_rules(s.body.as_bytes()).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((raw, parsed.clone()));
+    }
+    parsed
 }
 
 #[cfg(test)]

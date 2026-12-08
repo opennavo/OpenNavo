@@ -43,6 +43,7 @@ func (s *Store) ApplyAnalytics(ctx context.Context, rows []domain.AnalyticsRow, 
 		if err := tx.WithContext(ctx).Exec("INSERT INTO job_outbox (unique_key,job_type,payload) VALUES ('snapshot:build','snapshot:build','{}'::jsonb) ON CONFLICT (unique_key) DO NOTHING").Error; err != nil {
 			return fmt.Errorf("queue catalog snapshot: %w", err)
 		}
+		markOutboxQueued(ctx, tx)
 		return nil
 	})
 }

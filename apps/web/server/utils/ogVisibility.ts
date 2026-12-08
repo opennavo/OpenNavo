@@ -1,9 +1,12 @@
 import type { H3Event } from 'h3';
 import type { PackageKind, SiteLocale } from '@opennavo/shared';
 import { isPackageKind, SITE_LOCALES } from '@opennavo/shared';
+import { extractAppTokensFromPaths } from '../../shared/utils/packageLookupCache';
 import { apiStatus, fetchPackageDetail, publicApi } from './publicApi';
 
 const OG_PACKAGE_COMPONENT = 'OgPackageSatori';
+
+const inFlightVisibilityChecks = new Map<string, Promise<OgVisibilityDecision | undefined>>();
 
 /** A package share image's signed guard and the locale it renders in. */
 export interface PackageOgGuard {
@@ -109,25 +112,77 @@ async function lifecycleState(
 }
 
 /**
- * Reuses the public detail read (and its visibility-generation cache) once per share image. A 404
- * means private or unknown, so the image is rejected before nuxt-og-image can serve a cached PNG.
- * The lifecycle read only distinguishes a removed app (whose image still renders) from private;
- * it also excludes private apps, so private always wins.
+ * Clears in-flight visibility coalescing entries matching invalidated package paths so a new request
+ * after `/cache/invalidate` always issues a fresh check against `api-ssr`. No positive visibility is
+ * cached in-process across completed requests because production runs multiple `web` replicas while
+ * `WEB_INTERNAL_URL` targets a single replica; `api-ssr`'s shared-Redis visibility-generation fence
+ * provides sub-millisecond cross-replica caching and synchronous revocation.
+ */
+export function invalidatePackageOgVisibility(paths: readonly string[], og = false): number {
+  const tokens = extractAppTokensFromPaths(paths);
+  if (!tokens.size) {
+    if (!og) return 0;
+    const count = inFlightVisibilityChecks.size;
+    inFlightVisibilityChecks.clear();
+    return count;
+  }
+  let removed = 0;
+  for (const key of inFlightVisibilityChecks.keys()) {
+    const parts = key.split('|');
+    if (parts[2] && tokens.has(parts[2])) {
+      inFlightVisibilityChecks.delete(key);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+export function clearPackageOgVisibilityCache(): void {
+  inFlightVisibilityChecks.clear();
+}
+
+/**
+ * Validates package visibility against `api-ssr` (coalescing concurrent identical checks in-flight).
+ * A 404 means private or unknown, so the image is rejected before nuxt-og-image can serve or rebuild
+ * a cached PNG. The lifecycle read only distinguishes a removed app (whose image still renders) from
+ * private; it also excludes private apps, so private always wins across all replicas immediately.
  */
 export async function checkPackageOgVisibility(event: H3Event): Promise<OgVisibilityDecision | undefined> {
   if (event.method !== 'GET' && event.method !== 'HEAD') return undefined;
   const guard = packageOgGuard(event.path ?? event.node.req.url ?? '');
   if (guard === undefined) return undefined;
   if (guard === null) return { status: 404 };
+  const config = useRuntimeConfig(event);
+  const apiBase = (config.apiBaseInternal || config.public.apiBase).replace(/\/$/, '');
+  const cacheKey = `${apiBase}|${guard.kind}|${guard.token}|${guard.locale}`;
+
+  const existing = inFlightVisibilityChecks.get(cacheKey);
+  if (existing) return existing;
+
   const api = publicApi(event);
-  try {
-    const detail = await fetchPackageDetail(api, guard.token, guard.locale);
-    if (detail) return undefined;
-    if ((await lifecycleState(api, guard.kind, guard.token, guard.locale)) === 'removed') return undefined;
-    return { status: 404 };
-  } catch (error) {
-    // A removed detail response (410) is not private; keep the existing image.
-    if (apiStatus(error) === 410) return undefined;
-    return { status: 503 };
-  }
+  const check = (async (): Promise<OgVisibilityDecision | undefined> => {
+    try {
+      const detail = await fetchPackageDetail(api, guard.token, guard.locale);
+      if (detail) {
+        return undefined;
+      }
+      if ((await lifecycleState(api, guard.kind, guard.token, guard.locale)) === 'removed') {
+        return undefined;
+      }
+      return { status: 404 };
+    } catch (error) {
+      // A removed detail response (410) is not private; keep the existing image.
+      if (apiStatus(error) === 410) {
+        return undefined;
+      }
+      return { status: 503 };
+    }
+  })().finally(() => {
+    if (inFlightVisibilityChecks.get(cacheKey) === check) {
+      inFlightVisibilityChecks.delete(cacheKey);
+    }
+  });
+
+  inFlightVisibilityChecks.set(cacheKey, check);
+  return check;
 }

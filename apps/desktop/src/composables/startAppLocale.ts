@@ -36,6 +36,6 @@ export async function startAppLocale(
   });
   // Language can change between initial read and subscription; reread without overwriting newer events.
   const reread = await unwrap(commands.localeGet()).catch(() => null);
-  if (reread && !received) await apply(reread);
+  if (reread && !received && reread !== active) await apply(reread);
   return stop;
 }

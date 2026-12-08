@@ -154,6 +154,7 @@ commands.allow = [
   "system_open_privacy",
   "app_quit",
   "app_cancel_quit",
+  "tray_open_in_main",
   "permissions_get",
   "permission_settings_open",
   "permission_guide_open",
@@ -185,7 +186,8 @@ commands.allow = [
   "task_enqueue_many",
   "task_cancel",
   "task_list_active",
-  "task_log"
+  "task_log",
+  "tray_open_in_main"
 ]
 
 [[permission]]

@@ -3,8 +3,8 @@ use crate::webapps::{self, CreateWebApp, WebApp};
 
 #[tauri::command]
 #[specta::specta]
-pub fn webapps_list() -> Result<Vec<WebApp>, AppError> {
-    webapps::list()
+pub async fn webapps_list() -> Result<Vec<WebApp>, AppError> {
+    crate::blocking(webapps::list).await
 }
 
 #[tauri::command]
@@ -15,18 +15,18 @@ pub async fn webapps_create(input: CreateWebApp) -> Result<WebApp, AppError> {
 
 #[tauri::command]
 #[specta::specta]
-pub fn webapps_delete(id: String) -> Result<(), AppError> {
-    webapps::delete(&id)
+pub async fn webapps_delete(id: String) -> Result<(), AppError> {
+    crate::blocking(move || webapps::delete(&id)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn webapps_open(id: String) -> Result<(), AppError> {
-    webapps::open(&id)
+pub async fn webapps_open(id: String) -> Result<(), AppError> {
+    crate::blocking(move || webapps::open(&id)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub fn webapps_reveal(id: String) -> Result<(), AppError> {
-    webapps::reveal(&id)
+pub async fn webapps_reveal(id: String) -> Result<(), AppError> {
+    crate::blocking(move || webapps::reveal(&id)).await
 }

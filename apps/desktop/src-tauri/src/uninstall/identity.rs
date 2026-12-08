@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub name: Option<String>,
     pub bundle_id: Option<String>,
@@ -22,7 +22,7 @@ pub struct Identity {
     pub date_added: Option<i64>,
     pub managed: bool,
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
     pub id: String,
     pub files: Vec<PathBuf>,
@@ -74,13 +74,16 @@ impl MetadataProbe for NativeProbe {
                         .file_type()
                         .is_ok_and(|t| t.is_dir() && !t.is_symlink())
                     {
-                        let nested = bundle(&entry.path());
-                        if let Some(id) = nested.bundle_id {
+                        let entry_path = entry.path();
+                        let (bundle_id, executable) = nested_bundle_info(&entry_path);
+                        if let Some(id) = bundle_id {
                             result.component_ids.insert(id);
                         }
-                        result.executables.extend(nested.executables);
+                        if let Some(executable) = executable {
+                            result.executables.insert(executable);
+                        }
                         #[cfg(target_os = "macos")]
-                        if let Some(signing) = native::signing(&entry.path()) {
+                        if let Some(signing) = native::signing(&entry_path) {
                             result.groups.extend(signing.groups);
                         }
                     }
@@ -225,6 +228,23 @@ pub fn generic_bundle_id(id: &str) -> bool {
 pub fn user_domain() -> String {
     format!("gui/{}", unsafe { nix::libc::getuid() })
 }
+fn nested_bundle_info(path: &Path) -> (Option<String>, Option<String>) {
+    let info = path.join("Contents/Info.plist");
+    if super::rules::parents_safe(&info)
+        && std::fs::symlink_metadata(&info).is_ok_and(|m| m.is_file() && !m.is_symlink())
+        && let Ok(dict) = crate::library::files::plist(path)
+    {
+        let value = |key: &str| {
+            dict.get(key)
+                .and_then(plist::Value::as_string)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        return (value("CFBundleIdentifier"), value("CFBundleExecutable"));
+    }
+    (None, None)
+}
+
 pub fn bundle(path: &Path) -> Identity {
     let mut result = Identity::default();
     if super::rules::parents_safe(&path.join("Contents/Info.plist"))

@@ -132,9 +132,12 @@ pub fn check(c: &dyn Commands, home: &Path) -> Vec<PostureCheck> {
         }
     }
     checks.push(x);
-    let updates = Path::new("/Library/Preferences/com.apple.SoftwareUpdate.plist");
-    let config = boolean(value(updates, "ConfigDataInstall"));
-    let critical = boolean(value(updates, "CriticalUpdateInstall"));
+    let updates = plist(Path::new(
+        "/Library/Preferences/com.apple.SoftwareUpdate.plist",
+    ));
+    let updates_dict = updates.as_ref().and_then(plist::Value::as_dictionary);
+    let config = boolean(updates_dict.and_then(|d| d.get("ConfigDataInstall").cloned()));
+    let critical = boolean(updates_dict.and_then(|d| d.get("CriticalUpdateInstall").cloned()));
     checks.push(check_bool(
         PostureId::Updates,
         config.zip(critical).map(|(a, b)| a && b),
@@ -177,13 +180,14 @@ pub fn check(c: &dyn Commands, home: &Path) -> Vec<PostureCheck> {
         Some("x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"),
         PostureState::Warn,
     ));
-    let login = Path::new("/Library/Preferences/com.apple.loginwindow.plist");
-    let auto = plist(login).and_then(|p| {
-        p.as_dictionary().map(|d| {
-            d.get("autoLoginUser")
-                .and_then(|v| v.as_string())
-                .is_some_and(|v| !v.is_empty())
-        })
+    let login = plist(Path::new(
+        "/Library/Preferences/com.apple.loginwindow.plist",
+    ));
+    let login_dict = login.as_ref().and_then(plist::Value::as_dictionary);
+    let auto = login_dict.map(|d| {
+        d.get("autoLoginUser")
+            .and_then(|v| v.as_string())
+            .is_some_and(|v| !v.is_empty())
     });
     checks.push(check_bool(
         PostureId::Autologin,
@@ -194,7 +198,7 @@ pub fn check(c: &dyn Commands, home: &Path) -> Vec<PostureCheck> {
     ));
     checks.push(check_bool(
         PostureId::Guest,
-        boolean(value(login, "GuestEnabled")),
+        boolean(login_dict.and_then(|d| d.get("GuestEnabled").cloned())),
         false,
         Some(USERS),
         PostureState::Warn,

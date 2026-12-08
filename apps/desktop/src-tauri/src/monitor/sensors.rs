@@ -135,7 +135,17 @@ pub fn apple_raw() -> Option<Vec<(String, Option<f64>)>> {
     type Property = unsafe extern "C" fn(cf::Ref, cf::Ref) -> cf::Ref;
     type Event = unsafe extern "C" fn(cf::Ref, i64, i32, i64) -> cf::Ref;
     type Float = unsafe extern "C" fn(cf::Ref, i32) -> f64;
-    unsafe {
+    #[derive(Clone, Copy)]
+    struct HidSymbols {
+        create: Create,
+        matching: Matching,
+        services: Services,
+        property: Property,
+        event: Event,
+        float: Float,
+    }
+    static SYMBOLS: std::sync::OnceLock<Option<HidSymbols>> = std::sync::OnceLock::new();
+    let syms = (*SYMBOLS.get_or_init(|| unsafe {
         let lib = nix::libc::dlopen(
             c"/System/Library/Frameworks/IOKit.framework/IOKit".as_ptr(),
             nix::libc::RTLD_LAZY | nix::libc::RTLD_LOCAL,
@@ -143,31 +153,27 @@ pub fn apple_raw() -> Option<Vec<(String, Option<f64>)>> {
         if lib.is_null() {
             return None;
         }
-        struct Library(*mut c_void);
-        impl Drop for Library {
-            fn drop(&mut self) {
-                unsafe {
-                    nix::libc::dlclose(self.0);
-                }
-            }
-        }
-        let _library = Library(lib);
         macro_rules! symbol {
             ($name:literal,$ty:ty) => {{
                 let p = nix::libc::dlsym(lib, concat!($name, "\0").as_ptr().cast());
                 if p.is_null() {
+                    nix::libc::dlclose(lib);
                     return None;
                 }
                 std::mem::transmute::<*mut c_void, $ty>(p)
             }};
         }
-        let create = symbol!("IOHIDEventSystemClientCreate", Create);
-        let matching = symbol!("IOHIDEventSystemClientSetMatching", Matching);
-        let services = symbol!("IOHIDEventSystemClientCopyServices", Services);
-        let property = symbol!("IOHIDServiceClientCopyProperty", Property);
-        let event = symbol!("IOHIDServiceClientCopyEvent", Event);
-        let float = symbol!("IOHIDEventGetFloatValue", Float);
-        let client = cf::Owned::new(create(ptr::null()))?;
+        Some(HidSymbols {
+            create: symbol!("IOHIDEventSystemClientCreate", Create),
+            matching: symbol!("IOHIDEventSystemClientSetMatching", Matching),
+            services: symbol!("IOHIDEventSystemClientCopyServices", Services),
+            property: symbol!("IOHIDServiceClientCopyProperty", Property),
+            event: symbol!("IOHIDServiceClientCopyEvent", Event),
+            float: symbol!("IOHIDEventGetFloatValue", Float),
+        })
+    }))?;
+    unsafe {
+        let client = cf::Owned::new((syms.create)(ptr::null()))?;
         #[link(name = "CoreFoundation", kind = "framework")]
         unsafe extern "C" {
             fn CFNumberCreate(allocator: cf::Ref, kind: i32, value: *const i32) -> cf::Ref;
@@ -196,21 +202,23 @@ pub fn apple_raw() -> Option<Vec<(String, Option<f64>)>> {
             ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
             ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
         ))?;
-        matching(client.0, filter.0);
-        let list = cf::Owned::new(services(client.0))?;
+        (syms.matching)(client.0, filter.0);
+        let list = cf::Owned::new((syms.services)(client.0))?;
         let key = cf::string("Product")?;
         let count = cf::CFArrayGetCount(list.0);
         if !(0..=4096).contains(&count) {
             return None;
         }
-        let mut readings = vec![];
+        let mut readings = Vec::with_capacity(count as usize);
         for i in 0..count {
             let service = cf::CFArrayGetValueAtIndex(list.0, i);
-            let Some(name) = cf::Owned::new(property(service, key.0)).and_then(|v| cf::text(v.0))
+            let Some(name) =
+                cf::Owned::new((syms.property)(service, key.0)).and_then(|v| cf::text(v.0))
             else {
                 continue;
             };
-            let value = cf::Owned::new(event(service, 15, 0, 0)).map(|ev| float(ev.0, 15 << 16));
+            let value = cf::Owned::new((syms.event)(service, 15, 0, 0))
+                .map(|ev| (syms.float)(ev.0, 15 << 16));
             readings.push((name, value.filter(|v| v.is_finite())));
         }
         Some(readings)

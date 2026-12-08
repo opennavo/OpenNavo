@@ -25,6 +25,10 @@ export interface CanvasSparkOptions {
   hoverX?: number | null;
   /** Bridge short sampling gaps up to this many slots (matches MonitorSpark contract). */
   maxBridgedGap?: number;
+  /** Pre-measured CSS width from ResizeObserver to avoid per-frame getBoundingClientRect layout flushes. */
+  width?: number;
+  /** Pre-measured CSS height from ResizeObserver to avoid per-frame getBoundingClientRect layout flushes. */
+  height?: number;
 }
 
 export interface CanvasHoverHit {
@@ -35,10 +39,87 @@ export interface CanvasHoverHit {
   y: number;
 }
 
+// Reusable module-level scratch buffers for Fritsch-Carlson monotone cubic spline tangents & control points,
+// eliminating per-frame array allocations and duplicate tangent math across fill + stroke passes.
+let scratchCap = 0;
+let scratchDx = new Float64Array(0);
+let scratchDy = new Float64Array(0);
+let scratchM = new Float64Array(0);
+let scratchT = new Float64Array(0);
+let scratchBezier = new Float64Array(0);
+
+function ensureScratch(n: number) {
+  if (n <= scratchCap) return;
+  scratchCap = Math.max(n, scratchCap * 2, 128);
+  scratchDx = new Float64Array(scratchCap);
+  scratchDy = new Float64Array(scratchCap);
+  scratchM = new Float64Array(scratchCap);
+  scratchT = new Float64Array(scratchCap);
+  scratchBezier = new Float64Array(scratchCap * 6);
+}
+
 /**
- * Trace a Fritsch-Carlson monotone cubic Hermite spline (zero overshooting, exact at data points).
+ * Precompute Fritsch-Carlson monotone cubic Hermite spline control points into the shared scratch buffer.
+ * Returns the number of cubic segments written (0 when `pts.length <= 2`).
  */
-export function traceMonotoneCurve(ctx: CanvasRenderingContext2D, pts: readonly { x: number; y: number }[]) {
+export function prepareMonotoneCurve(pts: readonly { x: number; y: number }[]): number {
+  const n = pts.length;
+  if (n <= 2) return 0;
+
+  ensureScratch(n);
+  const segs = n - 1;
+  for (let i = 0; i < segs; i += 1) {
+    const dx = pts[i + 1]!.x - pts[i]!.x;
+    const dy = pts[i + 1]!.y - pts[i]!.y;
+    scratchDx[i] = dx;
+    scratchDy[i] = dy;
+    scratchM[i] = dy / (dx || 1);
+  }
+  scratchT[0] = scratchM[0]!;
+  scratchT[n - 1] = scratchM[n - 2]!;
+  for (let i = 1; i < segs; i += 1) {
+    const m0 = scratchM[i - 1]!;
+    const m1 = scratchM[i]!;
+    scratchT[i] = m0 * m1 <= 0 ? 0 : (m0 + m1) * 0.5;
+  }
+  for (let i = 0; i < segs; i += 1) {
+    const mi = scratchM[i]!;
+    if (Math.abs(mi) < 1e-6) {
+      scratchT[i] = 0;
+      scratchT[i + 1] = 0;
+    } else {
+      const a = scratchT[i]! / mi;
+      const b = scratchT[i + 1]! / mi;
+      const s = a * a + b * b;
+      if (s > 9) {
+        const k = 3 / Math.sqrt(s);
+        scratchT[i] = k * a * mi;
+        scratchT[i + 1] = k * b * mi;
+      }
+    }
+  }
+  for (let i = 0, off = 0; i < segs; i += 1, off += 6) {
+    const h = scratchDx[i]! / 3;
+    const p0 = pts[i]!;
+    const p1 = pts[i + 1]!;
+    scratchBezier[off] = p0.x + h;
+    scratchBezier[off + 1] = p0.y + scratchT[i]! * h;
+    scratchBezier[off + 2] = p1.x - h;
+    scratchBezier[off + 3] = p1.y - scratchT[i + 1]! * h;
+    scratchBezier[off + 4] = p1.x;
+    scratchBezier[off + 5] = p1.y;
+  }
+  return segs;
+}
+
+/**
+ * Replay precomputed monotone cubic control points onto a 2D canvas context.
+ */
+export function replayMonotoneCurve(
+  ctx: CanvasRenderingContext2D,
+  pts: readonly { x: number; y: number }[],
+  segments: number
+) {
   const n = pts.length;
   if (n < 2) return;
   ctx.moveTo(pts[0]!.x, pts[0]!.y);
@@ -46,56 +127,38 @@ export function traceMonotoneCurve(ctx: CanvasRenderingContext2D, pts: readonly 
     ctx.lineTo(pts[1]!.x, pts[1]!.y);
     return;
   }
-
-  const dx = Array.from<number>({ length: n - 1 });
-  const dy = Array.from<number>({ length: n - 1 });
-  const m = Array.from<number>({ length: n - 1 });
-  for (let i = 0; i < n - 1; i += 1) {
-    dx[i] = pts[i + 1]!.x - pts[i]!.x;
-    dy[i] = pts[i + 1]!.y - pts[i]!.y;
-    m[i] = dy[i]! / (dx[i]! || 1);
-  }
-  const t = Array.from<number>({ length: n });
-  t[0] = m[0]!;
-  t[n - 1] = m[n - 2]!;
-  for (let i = 1; i < n - 1; i += 1) {
-    if (m[i - 1]! * m[i]! <= 0) t[i] = 0;
-    else t[i] = (m[i - 1]! + m[i]!) / 2;
-  }
-  for (let i = 0; i < n - 1; i += 1) {
-    if (Math.abs(m[i]!) < 1e-6) {
-      t[i] = 0;
-      t[i + 1] = 0;
-    } else {
-      const a = t[i]! / m[i]!;
-      const b = t[i + 1]! / m[i]!;
-      const s = a * a + b * b;
-      if (s > 9) {
-        const k = 3 / Math.sqrt(s);
-        t[i] = k * a * m[i]!;
-        t[i + 1] = k * b * m[i]!;
-      }
-    }
-  }
-  for (let i = 0; i < n - 1; i += 1) {
-    const h = dx[i]! / 3;
+  for (let i = 0, off = 0; i < segments; i += 1, off += 6) {
     ctx.bezierCurveTo(
-      pts[i]!.x + h,
-      pts[i]!.y + t[i]! * h,
-      pts[i + 1]!.x - h,
-      pts[i + 1]!.y - t[i + 1]! * h,
-      pts[i + 1]!.x,
-      pts[i + 1]!.y
+      scratchBezier[off]!,
+      scratchBezier[off + 1]!,
+      scratchBezier[off + 2]!,
+      scratchBezier[off + 3]!,
+      scratchBezier[off + 4]!,
+      scratchBezier[off + 5]!
     );
   }
 }
 
+/**
+ * Trace a Fritsch-Carlson monotone cubic Hermite spline (zero overshooting, exact at data points).
+ */
+export function traceMonotoneCurve(ctx: CanvasRenderingContext2D, pts: readonly { x: number; y: number }[]) {
+  const segments = prepareMonotoneCurve(pts);
+  replayMonotoneCurve(ctx, pts, segments);
+}
+
 export function setupHiDpiCanvas(
-  canvas: HTMLCanvasElement
+  canvas: HTMLCanvasElement,
+  measuredW?: number,
+  measuredH?: number
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
-  const rect = canvas.getBoundingClientRect();
-  const w = rect.width || canvas.clientWidth;
-  const h = rect.height || canvas.clientHeight;
+  let w = measuredW && measuredW > 0 ? measuredW : 0;
+  let h = measuredH && measuredH > 0 ? measuredH : 0;
+  if (!w || !h) {
+    const rect = canvas.getBoundingClientRect();
+    w = w || rect.width || canvas.clientWidth;
+    h = h || rect.height || canvas.clientHeight;
+  }
   if (w < 2 || h < 2) return null;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
@@ -157,7 +220,7 @@ export function drawCanvasSpark(
   values: readonly (number | null)[],
   opts: CanvasSparkOptions
 ): CanvasHoverHit | null {
-  const box = setupHiDpiCanvas(canvas);
+  const box = setupHiDpiCanvas(canvas, opts.width, opts.height);
   if (!box) return null;
   const { ctx, w, h } = box;
   ctx.clearRect(0, 0, w, h);
@@ -169,9 +232,22 @@ export function drawCanvasSpark(
   const phase = opts.phase ?? 0;
   const maxBridgedGap = opts.maxBridgedGap ?? 5;
 
-  const allNums = values.filter((v): v is number => v != null && Number.isFinite(v));
-  const secNums = (opts.secondary ?? []).filter((v): v is number => v != null && Number.isFinite(v));
-  const top = opts.max ?? Math.max(1e-6, ...allNums, ...secNums) * 1.15;
+  let top = opts.max;
+  if (top == null) {
+    let peak = 1e-6;
+    for (let i = 0; i < values.length; i += 1) {
+      const v = values[i];
+      if (v != null && Number.isFinite(v) && v > peak) peak = v;
+    }
+    const sec = opts.secondary;
+    if (sec) {
+      for (let i = 0; i < sec.length; i += 1) {
+        const v = sec[i];
+        if (v != null && Number.isFinite(v) && v > peak) peak = v;
+      }
+    }
+    top = peak * 1.15;
+  }
 
   if (opts.grid) {
     ctx.save();
@@ -209,10 +285,12 @@ export function drawCanvasSpark(
       continue;
     }
 
+    const segments = prepareMonotoneCurve(pts);
+
     if (opts.fill !== false) {
       ctx.save();
       ctx.beginPath();
-      traceMonotoneCurve(ctx, pts);
+      replayMonotoneCurve(ctx, pts, segments);
       ctx.lineTo(pts[pts.length - 1]!.x, h);
       ctx.lineTo(pts[0]!.x, h);
       ctx.closePath();
@@ -226,7 +304,7 @@ export function drawCanvasSpark(
 
     ctx.save();
     ctx.beginPath();
-    traceMonotoneCurve(ctx, pts);
+    replayMonotoneCurve(ctx, pts, segments);
     ctx.strokeStyle = color;
     ctx.lineWidth = opts.lineWidth ?? 1.65;
     ctx.lineJoin = 'round';
@@ -240,9 +318,10 @@ export function drawCanvasSpark(
     const secRuns = buildPointRuns(opts.secondary, w, h, top, padT, padB, phase, maxBridgedGap);
     for (const secPts of secRuns) {
       if (secPts.length < 2) continue;
+      const secSegments = prepareMonotoneCurve(secPts);
       ctx.save();
       ctx.beginPath();
-      traceMonotoneCurve(ctx, secPts);
+      replayMonotoneCurve(ctx, secPts, secSegments);
       ctx.strokeStyle = hexAlpha(secColor, 0.78);
       ctx.lineWidth = 1.4;
       ctx.setLineDash([4, 4]);
@@ -254,14 +333,15 @@ export function drawCanvasSpark(
   }
 
   if (opts.hoverX != null && opts.hoverX >= 0 && opts.hoverX <= w) {
-    const flat = runs.flat();
     let closest: ChartPoint | null = null;
     let bestDist = Infinity;
-    for (const pt of flat) {
-      const dist = Math.abs(pt.x - opts.hoverX);
-      if (dist < bestDist) {
-        bestDist = dist;
-        closest = pt;
+    for (const run of runs) {
+      for (const pt of run) {
+        const dist = Math.abs(pt.x - opts.hoverX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          closest = pt;
+        }
       }
     }
     if (closest) {

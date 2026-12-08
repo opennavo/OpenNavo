@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref } from 'vue';
+import { computed, markRaw, onScopeDispose, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
 import type {
@@ -37,14 +37,94 @@ export function isUnused(app: LocalApp, now = Date.now()): boolean {
   return app.removable && !app.running && app.lastUsedAt !== null && now - app.lastUsedAt >= UNUSED_DAYS * DAY;
 }
 
+const fileSrcCache = new Map<string, string>();
+const MAX_FILE_SRC_CACHE = 2048;
+
+/** Memoized Tauri asset URL for local icon paths; returns null outside Tauri runtime. */
+export function cachedFileSrc(path: string | null | undefined): string | null {
+  if (!path || !isTauri()) return null;
+  let hit = fileSrcCache.get(path);
+  if (hit !== undefined) return hit;
+  hit = convertFileSrc(path);
+  if (fileSrcCache.size >= MAX_FILE_SRC_CACHE) fileSrcCache.clear();
+  fileSrcCache.set(path, hit);
+  return hit;
+}
+
 /** Icon exported by Rust into the asset-protocol cache; browser mode (dev:web) falls back to letter tiles. */
 export function localAppIcon(app: LocalApp | undefined): string | null {
-  return app?.iconPath && isTauri() ? convertFileSrc(app.iconPath) : null;
+  return cachedFileSrc(app?.iconPath);
 }
 
 /** Cask task targets carry a site alias or the complete Homebrew installation identity. */
 export function matchesCask(app: LocalApp, token: string): boolean {
   return Boolean((app.cask || app.source === 'homebrew') && (app.cask === token || app.catalogToken === token));
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameLocalApp(a: LocalApp, b: LocalApp): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.version === b.version &&
+    a.path === b.path &&
+    a.bundleId === b.bundleId &&
+    a.sizeBytes === b.sizeBytes &&
+    a.installedAt === b.installedAt &&
+    a.lastUsedAt === b.lastUsedAt &&
+    a.running === b.running &&
+    a.removable === b.removable &&
+    a.protectedReason === b.protectedReason &&
+    a.uninstaller === b.uninstaller &&
+    a.source === b.source &&
+    a.updater === b.updater &&
+    a.teamId === b.teamId &&
+    a.vendor === b.vendor &&
+    a.arch === b.arch &&
+    a.runtime === b.runtime &&
+    a.runtimeConfidence === b.runtimeConfidence &&
+    a.cask === b.cask &&
+    a.homebrewCask === b.homebrewCask &&
+    a.catalogToken === b.catalogToken &&
+    a.iconPath === b.iconPath &&
+    sameStringArray(a.runtimeEvidence, b.runtimeEvidence)
+  );
+}
+
+function sameLocalAppList(prev: readonly LocalApp[], next: readonly LocalApp[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!sameLocalApp(prev[i]!, next[i]!)) return false;
+  }
+  return true;
+}
+
+function sameFootprintMap(prev: Record<string, Footprint>, next: Record<string, Footprint>): boolean {
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (let i = 0; i < nextKeys.length; i += 1) {
+    const k = nextKeys[i]!;
+    const a = prev[k];
+    const b = next[k];
+    if (!a || !b) return false;
+    if (
+      a.appBytes !== b.appBytes ||
+      a.dataBytes !== b.dataBytes ||
+      a.cacheBytes !== b.cacheBytes ||
+      a.complete !== b.complete
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Every app on this Mac (Installed, uninstall): local_apps_list returns the cache immediately; reread on local-apps:changed. */
@@ -55,7 +135,7 @@ export const useLocalAppsStore = defineStore('localApps', () => {
   let sequence = 0;
   const footprints = ref<Record<string, Footprint>>({});
   const footprintErrors = ref<Record<string, AppError>>({});
-  const scanProgress = ref<FootprintProgress | null>(null);
+  const scanProgress = shallowRef<FootprintProgress | null>(null);
   let footprintGeneration = 0;
   let cacheSequence = 0;
   let disposed = false;
@@ -89,7 +169,8 @@ export const useLocalAppsStore = defineStore('localApps', () => {
     const request = unwrap(commands.localAppFootprint(id))
       .catch(() => null)
       .then(result => {
-        if (result && !disposed && generation === footprintGeneration && find(id)) footprints.value[id] = result;
+        if (result && !disposed && generation === footprintGeneration && find(id))
+          footprints.value[id] = markRaw(result);
         return generation === footprintGeneration ? result : null;
       })
       .finally(() => pending.delete(key));
@@ -103,9 +184,19 @@ export const useLocalAppsStore = defineStore('localApps', () => {
     const request = ++cacheSequence;
     const result = await unwrap(commands.localAppFootprints()).catch(() => null);
     if (result && !disposed && current === footprintGeneration && request === cacheSequence) {
-      footprints.value = result.values;
-      footprintErrors.value = result.errors;
-      scanProgress.value = result.progress;
+      const nextValues: Record<string, Footprint> = {};
+      for (const [key, val] of Object.entries(result.values)) {
+        if (val) nextValues[key] = markRaw(val);
+      }
+      const nextErrors: Record<string, AppError> = {};
+      for (const [key, err] of Object.entries(result.errors)) {
+        if (err) nextErrors[key] = markRaw(err);
+      }
+      if (!sameFootprintMap(footprints.value, nextValues)) {
+        footprints.value = nextValues;
+      }
+      footprintErrors.value = nextErrors;
+      scanProgress.value = result.progress ? markRaw(result.progress) : null;
     }
   }
 
@@ -144,6 +235,20 @@ export const useLocalAppsStore = defineStore('localApps', () => {
   }
 
   const byId = computed(() => new Map(items.value.map(app => [app.id, app])));
+  const byBundleId = computed(() => {
+    const map = new Map<string, LocalApp>();
+    for (const app of items.value) {
+      if (app.bundleId && !map.has(app.bundleId)) map.set(app.bundleId, app);
+    }
+    return map;
+  });
+  const byPath = computed(() => {
+    const map = new Map<string, LocalApp>();
+    for (const app of items.value) {
+      if (!map.has(app.path)) map.set(app.path, app);
+    }
+    return map;
+  });
   const byCask = computed(
     () =>
       new Map(
@@ -157,6 +262,8 @@ export const useLocalAppsStore = defineStore('localApps', () => {
       )
   );
   const find = (id: string) => byId.value.get(id);
+  const findByBundleId = (bundleId: string) => byBundleId.value.get(bundleId);
+  const findByPath = (path: string) => byPath.value.get(path);
   const findCask = (token: string) => byCask.value.get(token);
 
   /** seen: the task changes announced when the read started, so it reflects them. */
@@ -171,10 +278,13 @@ export const useLocalAppsStore = defineStore('localApps', () => {
       if (!app || matchesCask(app, adoption.cask) || settled(adoption)) adoptions.delete(id);
     }
     const list = result.filter(app => !removals.has(app.id)).map(adopted);
-    items.value = list;
+    if (!loaded.value || !sameLocalAppList(items.value, list)) {
+      items.value = list;
+    }
     loaded.value = true;
+    const activeIds = new Set(list.map(app => app.id));
     for (const id of Object.keys(footprints.value)) {
-      if (!list.some(app => app.id === id)) delete footprints.value[id];
+      if (!activeIds.has(id)) delete footprints.value[id];
     }
     void loadFootprints();
   }
@@ -263,7 +373,11 @@ export const useLocalAppsStore = defineStore('localApps', () => {
     footprint,
     loadFootprints,
     byId,
+    byBundleId,
+    byPath,
     find,
+    findByBundleId,
+    findByPath,
     findCask,
     load,
     refresh,

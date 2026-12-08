@@ -160,7 +160,11 @@ func addOutbox(ctx context.Context, tx *gorm.DB, jobType string, ref string, id 
 	if err != nil {
 		return err
 	}
-	return tx.WithContext(ctx).Exec("INSERT INTO job_outbox (unique_key,job_type,payload) VALUES (?,?,?::jsonb) ON CONFLICT (unique_key) DO NOTHING", fmt.Sprintf("%s:%d", jobType, id), jobType, string(payload)).Error
+	if err := tx.WithContext(ctx).Exec("INSERT INTO job_outbox (unique_key,job_type,payload) VALUES (?,?,?::jsonb) ON CONFLICT (unique_key) DO NOTHING", fmt.Sprintf("%s:%d", jobType, id), jobType, string(payload)).Error; err != nil {
+		return err
+	}
+	markOutboxQueued(ctx, tx)
+	return nil
 }
 
 func (s *Store) ApplyCatalogBatch(ctx context.Context, mutations []CatalogMutation) error {

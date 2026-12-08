@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue';
+import { computed, markRaw, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import type { InstalledItem, Kind, StorageSummary, Task } from '@/ipc/bindings';
 import { IpcError, commands, packageKey, unwrap } from '@/ipc/client';
@@ -11,7 +11,7 @@ export const SETTLE_LIMIT = 60_000;
 
 /** Installed packages (06 §6.7): library_list immediately returns memory cache; reread on library:changed. */
 export const useLibraryStore = defineStore('library', () => {
-  const items = ref<InstalledItem[]>([]);
+  const items = shallowRef<InstalledItem[]>([]);
   const loaded = ref(false);
   const refreshing = ref(false);
   let pendingRefresh: Promise<InstalledItem[]> | undefined;
@@ -23,12 +23,23 @@ export const useLibraryStore = defineStore('library', () => {
   const installs = new Map<string, { item: InstalledItem; at: number }>();
   const removals = new Map<string, number>();
   const pins = new Map<string, { pinned: boolean; at: number }>();
-  const storage = ref<StorageSummary | null>(null);
+  const storage = shallowRef<StorageSummary | null>(null);
 
   const byKey = computed(() => new Map(items.value.map(item => [packageKey(item.kind, item.token), item])));
-  const find = (kind: Kind, token: string) =>
-    byKey.value.get(packageKey(kind, token)) ??
-    items.value.find(item => item.kind === kind && item.fullToken === token);
+  const byFullKey = computed(() => {
+    const map = new Map<string, InstalledItem>();
+    for (const item of items.value) {
+      if (item.fullToken) {
+        const key = packageKey(item.kind, item.fullToken);
+        if (!map.has(key)) map.set(key, item);
+      }
+    }
+    return map;
+  });
+  const find = (kind: Kind, token: string) => {
+    const key = packageKey(kind, token);
+    return byKey.value.get(key) ?? byFullKey.value.get(key);
+  };
 
   function accept(list: InstalledItem[]) {
     const listed = new Map(list.map(item => [packageKey(item.kind, item.token), item]));
@@ -44,9 +55,9 @@ export const useLibraryStore = defineStore('library', () => {
         .filter(item => !removals.has(packageKey(item.kind, item.token)))
         .map(item => {
           const pin = pins.get(packageKey(item.kind, item.token));
-          return pin ? { ...item, pinned: pin.pinned } : item;
+          return markRaw(pin ? { ...item, pinned: pin.pinned } : item);
         }),
-      ...[...installs.values()].map(entry => entry.item)
+      ...[...installs.values()].map(entry => markRaw(entry.item))
     ];
     loaded.value = true;
   }

@@ -2,7 +2,12 @@ import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import { createEvent } from 'h3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { checkPackageOgVisibility, packageOgGuard } from '../server/utils/ogVisibility';
+import {
+  checkPackageOgVisibility,
+  clearPackageOgVisibilityCache,
+  invalidatePackageOgVisibility,
+  packageOgGuard
+} from '../server/utils/ogVisibility';
 
 function event(path: string) {
   const socket = new Socket();
@@ -37,6 +42,7 @@ function stubApi(fetch: ReturnType<typeof vi.fn>) {
 }
 
 afterEach(() => {
+  clearPackageOgVisibilityCache();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -100,5 +106,40 @@ describe('package share-image visibility', () => {
       query: { locale: 'zh-CN' },
       headers: { 'X-Client-Platform': 'web', 'X-OpenNavo-Caps': 'link' }
     });
+  });
+
+  it('coalesces concurrent share-image checks in flight while always failing closed immediately across replicas', async () => {
+    let privateMode = false;
+    let releaseFirst!: () => void;
+    let gateFirst = true;
+    const fetch = vi.fn(async () => {
+      if (gateFirst) {
+        gateFirst = false;
+        await new Promise<void>(resolve => {
+          releaseFirst = resolve;
+        });
+      }
+      if (privateMode) throw { statusCode: 404 };
+      return { data: { kind: 'cask', token: 'hot-app', displayName: 'Hot App' } };
+    });
+    stubApi(fetch);
+    const path = imagePath('cask', 'hot-app');
+
+    // Concurrent requests on the same replica coalesce into a single upstream API read.
+    const c1 = checkPackageOgVisibility(event(path));
+    const c2 = checkPackageOgVisibility(event(path));
+    const c3 = checkPackageOgVisibility(event(path));
+    releaseFirst();
+    expect(await Promise.all([c1, c2, c3])).toEqual([undefined, undefined, undefined]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Even on a sibling replica that did NOT receive /cache/invalidate, turning private fails closed immediately.
+    privateMode = true;
+    expect(await checkPackageOgVisibility(event(path))).toEqual({ status: 404 });
+
+    // Restoring public visibility succeeds immediately without stale negative pinning.
+    privateMode = false;
+    expect(await checkPackageOgVisibility(event(path))).toBeUndefined();
+    expect(invalidatePackageOgVisibility(['/zh/apps/hot-app/versions'], true)).toBe(0);
   });
 });

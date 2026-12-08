@@ -1,6 +1,7 @@
 package traditional
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -80,4 +81,18 @@ func TestMarkdownSyntaxNeverBecomesConvertibleProse(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got)
 	}
+}
+
+func TestLiteralRegexpCacheReusesAndBoundsEntries(t *testing.T) {
+	first := literalRegexp(buildLiteralPattern([]string{"Arc", "Orbit", "Arc"}))
+	second := literalRegexp(buildLiteralPattern([]string{"Orbit", "Arc"}))
+	require.Same(t, first, second)
+	for i := range literalRegexpCacheSize * 2 {
+		re := literalRegexp(buildLiteralPattern([]string{fmt.Sprintf("Brand-%d", i)}))
+		require.NotNil(t, re)
+	}
+	literalRegexps.mu.RLock()
+	size := len(literalRegexps.entries)
+	literalRegexps.mu.RUnlock()
+	require.LessOrEqual(t, size, literalRegexpCacheSize)
 }

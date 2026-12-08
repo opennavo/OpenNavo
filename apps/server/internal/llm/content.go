@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -248,7 +249,9 @@ func ValidateContent(out ContentOutput, in ContentInput) error {
 	return nil
 }
 
-var latinDetector = lingua.NewLanguageDetectorBuilder().FromLanguages(lingua.English, lingua.Spanish, lingua.Portuguese, lingua.French, lingua.German, lingua.Italian).WithMinimumRelativeDistance(0.1).Build()
+var latinDetector = sync.OnceValue(func() lingua.LanguageDetector {
+	return lingua.NewLanguageDetectorBuilder().FromLanguages(lingua.English, lingua.Spanish, lingua.Portuguese, lingua.French, lingua.German, lingua.Italian).WithMinimumRelativeDistance(0.1).Build()
+})
 
 // Validate character scripts first, then distinguish Latin languages with the offline model; reject uncertainty and retry strictly.
 func MatchesLanguage(text, locale string) bool {
@@ -276,7 +279,7 @@ func MatchesLanguage(text, locale string) bool {
 	if han+kana+cyrillic > 0 || latin == 0 {
 		return false
 	}
-	language, confident := latinDetector.DetectLanguageOf(text)
+	language, confident := latinDetector().DetectLanguageOf(text)
 	expected, ok := map[string]lingua.Language{"en-US": lingua.English, "es-ES": lingua.Spanish, "pt-BR": lingua.Portuguese, "de-DE": lingua.German, "fr-FR": lingua.French, "it-IT": lingua.Italian}[locale]
 	return ok && confident && language == expected
 }

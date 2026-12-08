@@ -208,6 +208,32 @@ describe('OnVersionEntry', () => {
     });
     expect(wrapper.find('[lang]').attributes('lang')).toBe('en-US');
   });
+
+  it('Defers the markdown slot when lazyMarkdown is true on a collapsed entry until toggled open', async () => {
+    let renders = 0;
+    const wrapper = mount(OnVersionEntry, {
+      props: {
+        entry: entry('1.136.0', { sections: [], bodyMarkdown: '## Deferred\n\nBody text' }),
+        collapsed: true,
+        lazyMarkdown: true
+      },
+      slots: {
+        markdown: ({ source }: { source: string }) => {
+          renders += 1;
+          return h('div', { class: 'lazy-md' }, source);
+        }
+      },
+      global: withLocale('en-US')
+    });
+    expect(renders).toBe(0);
+    expect(wrapper.find('.lazy-md').exists()).toBe(false);
+
+    const details = wrapper.get('details');
+    (details.element as HTMLDetailsElement).open = true;
+    await details.trigger('toggle');
+    expect(renders).toBe(1);
+    expect(wrapper.get('.lazy-md').text()).toContain('## Deferred');
+  });
 });
 
 describe('OnVersionTimeline', () => {

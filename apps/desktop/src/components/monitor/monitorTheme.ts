@@ -33,38 +33,125 @@ export function heatClass(tier: HeatTier): string {
   return tier > 0 ? `on-mon-heat on-mon-heat-${tier}` : '';
 }
 
+const cssColorCache = new Map<string, string>();
+const themeSubscribers = new Set<() => void>();
+let sharedThemeObserver: MutationObserver | null = null;
+let sharedThemeMedia: MediaQueryList | null = null;
+
+function notifyThemeChanged() {
+  cssColorCache.clear();
+  for (const listener of themeSubscribers) listener();
+}
+
+function ensureThemeWatchers() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  let started = false;
+  if (!sharedThemeObserver && typeof MutationObserver !== 'undefined') {
+    sharedThemeObserver = new MutationObserver(notifyThemeChanged);
+    sharedThemeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    started = true;
+  }
+  if (!sharedThemeMedia && typeof window.matchMedia === 'function') {
+    sharedThemeMedia = window.matchMedia('(prefers-color-scheme: light)');
+    sharedThemeMedia.addEventListener?.('change', notifyThemeChanged);
+    started = true;
+  }
+  if (started) cssColorCache.clear();
+}
+
+function teardownThemeWatchersIfIdle() {
+  if (themeSubscribers.size > 0) return;
+  sharedThemeObserver?.disconnect();
+  sharedThemeObserver = null;
+  sharedThemeMedia?.removeEventListener?.('change', notifyThemeChanged);
+  sharedThemeMedia = null;
+  cssColorCache.clear();
+}
+
+/** Subscribe to theme changes across all monitor charts using a single shared DOM/media observer. */
+export function subscribeMonitorTheme(listener: () => void): () => void {
+  ensureThemeWatchers();
+  themeSubscribers.add(listener);
+  return () => {
+    themeSubscribers.delete(listener);
+    teardownThemeWatchersIfIdle();
+  };
+}
+
 /** Resolve a CSS variable name (e.g. `--on-m-cpu` or `var(--on-m-cpu)`) against an element or document root. */
 export function resolveCssColor(token: string, el?: HTMLElement | null): string {
-  if (typeof window === 'undefined') return token;
+  if (typeof window === 'undefined' || typeof document === 'undefined') return token;
   const trimmed = token.trim();
   const varName = trimmed.startsWith('var(') && trimmed.endsWith(')') ? trimmed.slice(4, -1).trim() : trimmed;
   if (varName.startsWith('--')) {
-    const target = el ?? document.documentElement;
+    const scoped = el?.closest?.('[data-theme]') as HTMLElement | null | undefined;
+    const rootTheme = document.documentElement.getAttribute('data-theme') ?? '';
+    const scopedTheme = scoped && scoped !== document.documentElement ? scoped.getAttribute('data-theme') : null;
+    const systemLight =
+      sharedThemeMedia?.matches ??
+      (typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: light)').matches : false);
+    const cacheKey =
+      scopedTheme == null ? `root:${rootTheme}:${systemLight}:${varName}` : `sub:${scopedTheme}:${varName}`;
+    const cached = cssColorCache.get(cacheKey);
+    if (cached) return cached;
+
+    const target = scoped ?? el ?? document.documentElement;
     const resolved = getComputedStyle(target).getPropertyValue(varName).trim();
-    if (resolved) return resolved;
-    const rootResolved = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
-    if (rootResolved) return rootResolved;
+    if (resolved) {
+      if (cssColorCache.size >= 128) cssColorCache.clear();
+      cssColorCache.set(cacheKey, resolved);
+      return resolved;
+    }
+    const rootResolved =
+      target === document.documentElement
+        ? ''
+        : getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+    if (rootResolved) {
+      if (cssColorCache.size >= 128) cssColorCache.clear();
+      cssColorCache.set(cacheKey, rootResolved);
+      return rootResolved;
+    }
   }
   return trimmed;
 }
 
+const rgbTupleCache = new Map<string, string>();
+const RGB_MATCH_RE = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/;
+
+function parseRgbTuple(trimmed: string): string {
+  const cached = rgbTupleCache.get(trimmed);
+  if (cached !== undefined) return cached;
+
+  let tuple = '';
+  if (trimmed.startsWith('#')) {
+    const len = trimmed.length;
+    if (len === 7) {
+      const r = Number.parseInt(trimmed.slice(1, 3), 16);
+      const g = Number.parseInt(trimmed.slice(3, 5), 16);
+      const b = Number.parseInt(trimmed.slice(5, 7), 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        tuple = `${r}, ${g}, ${b}`;
+      }
+    } else if (len === 4) {
+      const r = Number.parseInt(trimmed[1]!, 16) * 17;
+      const g = Number.parseInt(trimmed[2]!, 16) * 17;
+      const b = Number.parseInt(trimmed[3]!, 16) * 17;
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        tuple = `${r}, ${g}, ${b}`;
+      }
+    }
+  } else {
+    const rgbMatch = RGB_MATCH_RE.exec(trimmed);
+    if (rgbMatch) tuple = `${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}`;
+  }
+
+  if (rgbTupleCache.size >= 256) rgbTupleCache.clear();
+  rgbTupleCache.set(trimmed, tuple);
+  return tuple;
+}
+
 export function hexAlpha(color: string, alpha: number): string {
   const trimmed = color.trim();
-  if (trimmed.startsWith('#')) {
-    let hex = trimmed.slice(1);
-    if (hex.length === 3)
-      hex = hex
-        .split('')
-        .map(c => c + c)
-        .join('');
-    if (hex.length === 6) {
-      const r = Number.parseInt(hex.slice(0, 2), 16);
-      const g = Number.parseInt(hex.slice(2, 4), 16);
-      const b = Number.parseInt(hex.slice(4, 6), 16);
-      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-    }
-  }
-  const rgbMatch = trimmed.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-  if (rgbMatch) return `rgba(${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}, ${alpha})`;
-  return trimmed;
+  const tuple = parseRgbTuple(trimmed);
+  return tuple ? `rgba(${tuple}, ${alpha})` : trimmed;
 }

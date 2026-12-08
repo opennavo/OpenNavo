@@ -136,6 +136,14 @@ void *on_monitor_power_create(void) {
 }
 void on_monitor_power_free(void *context) { Power *p=context; if(!p) return; if(p->previous) CFRelease(p->previous); CFRelease(p->channels); CFRelease(p->subscription); dlclose(p->library); free(p); }
 void on_monitor_power_reset(void *context) { Power *p=context; if(p&&p->previous) { CFRelease(p->previous); p->previous=NULL; } }
+static char *copy_json_data(NSData *json) {
+    if(!json) return NULL;
+    char *buf=malloc(json.length+1);
+    if(!buf) return NULL;
+    memcpy(buf,json.bytes,json.length);
+    buf[json.length]=0;
+    return buf;
+}
 char *on_monitor_power_read(void *context,double seconds) {
     @autoreleasepool {
         Power *p=context; if(!p) return NULL;
@@ -150,8 +158,7 @@ char *on_monitor_power_read(void *context,double seconds) {
             return 0;
         });
         CFRelease(delta);
-        NSData *json=[NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        return json?strdup([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String):NULL;
+        return copy_json_data([NSJSONSerialization dataWithJSONObject:out options:0 error:nil]);
     }
 }
 char *on_monitor_power_probe(void) {
@@ -165,8 +172,7 @@ char *on_monitor_power_probe(void) {
             [out addObject:@{@"name":name?:@"",@"unit":unit?:@""}]; return 0;
         });
         CFRelease(sample); on_monitor_power_free(p);
-        NSData *json=[NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
-        return json?strdup([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String):NULL;
+        return copy_json_data([NSJSONSerialization dataWithJSONObject:out options:0 error:nil]);
     }
 }
 static NSDictionary *props(io_registry_entry_t entry) {
@@ -215,8 +221,7 @@ static BOOL visible_mount(NSString *path,NSArray *roles) {
     return YES;
 }
 static char *json_string(id value) {
-    NSData *json=[NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
-    return json?strdup([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String):NULL;
+    return copy_json_data([NSJSONSerialization dataWithJSONObject:value options:0 error:nil]);
 }
 char *on_monitor_media_info(const char *bsd) {
     @autoreleasepool {
@@ -276,6 +281,32 @@ char *on_monitor_smart_read(void) {
     @autoreleasepool {
         NSMutableArray *devices=[NSMutableArray array]; io_iterator_t it=0;
         if(IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOMedia"),&it)!=KERN_SUCCESS) return NULL;
+        // Pre-resolve mounted volumes and their ancestor registry IDs once instead of per disk.
+        NSMutableArray *resolvedMounts=[NSMutableArray array];
+        struct statfs *fs=NULL; int mountCount=getmntinfo(&fs,MNT_NOWAIT);
+        for(int j=0;j<mountCount;j++) {
+            const char *bsd=fs[j].f_mntfromname;
+            if(strncmp(bsd,"/dev/",5)!=0) continue;
+            io_service_t mounted=IOServiceGetMatchingService(kIOMainPortDefault,IOBSDNameMatching(kIOMainPortDefault,0,bsd+5));
+            if(!mounted) continue;
+            NSDictionary *mountMeta=media_info(mounted);
+            NSString *path=@(fs[j].f_mntonname);
+            if(visible_mount(path,mountMeta[@"roles"])) {
+                NSMutableSet *ancestors=[NSMutableSet set];
+                io_registry_entry_t e=mounted;
+                for(int n=0;n<64;n++) {
+                    uint64_t id=0; IORegistryEntryGetRegistryEntryID(e,&id);
+                    if(id!=0) [ancestors addObject:@(id)];
+                    io_registry_entry_t next=0;
+                    if(IORegistryEntryGetParentEntry(e,kIOServicePlane,&next)!=KERN_SUCCESS) break;
+                    IOObjectRelease(e); e=next;
+                }
+                IOObjectRelease(e);
+                [resolvedMounts addObject:@{@"path":path,@"ancestors":ancestors}];
+            } else {
+                IOObjectRelease(mounted);
+            }
+        }
         io_service_t media;
         while((media=IOIteratorNext(it))) {
             NSDictionary *m=props(media);
@@ -303,15 +334,18 @@ char *on_monitor_smart_read(void) {
             NSString *identity=[NSString stringWithFormat:@"ioreg-%llu",(unsigned long long)deviceID];
             BOOL duplicate=NO; for(NSDictionary *d in devices) if([d[@"id"] isEqualToString:identity]) duplicate=YES;
             if(!duplicate) {
-                NSMutableArray *mounts=[NSMutableArray array]; struct statfs *fs=NULL; int count=getmntinfo(&fs,MNT_NOWAIT);
-                for(int j=0;j<count;j++) { const char *bsd=fs[j].f_mntfromname; if(strncmp(bsd,"/dev/",5)!=0) continue; io_service_t mounted=IOServiceGetMatchingService(kIOMainPortDefault,IOBSDNameMatching(kIOMainPortDefault,0,bsd+5)); if(!mounted) continue;
-                    NSDictionary *mountMeta=media_info(mounted); io_registry_entry_t e=mounted; for(int n=0;n<64;n++) { uint64_t id=0; IORegistryEntryGetRegistryEntryID(e,&id); if(id==deviceID) { NSString *path=@(fs[j].f_mntonname); if(visible_mount(path,mountMeta[@"roles"])&&![mounts containsObject:path]) [mounts addObject:path]; break; } io_registry_entry_t next=0; if(IORegistryEntryGetParentEntry(e,kIOServicePlane,&next)!=KERN_SUCCESS) break; IOObjectRelease(e); e=next; } IOObjectRelease(e);
+                NSMutableArray *mounts=[NSMutableArray array];
+                NSNumber *targetID=@(deviceID);
+                for(NSDictionary *rm in resolvedMounts) {
+                    if([rm[@"ancestors"] containsObject:targetID] && ![mounts containsObject:rm[@"path"]]) {
+                        [mounts addObject:rm[@"path"]];
+                    }
                 }
                 NSMutableDictionary *d=[@{@"id":identity,@"name":name,@"internal":@(internal),@"smart":read[@"smart"]?:@"unsupported",@"percentUsed":NSNull.null,@"temperatureC":NSNull.null,@"powerOnHours":NSNull.null,@"dataWrittenBytes":NSNull.null,@"mountPoints":mounts} mutableCopy]; [d addEntriesFromDictionary:read]; [devices addObject:d];
             }
             IOObjectRelease(parent); IOObjectRelease(media);
         }
-        IOObjectRelease(it); NSData *json=[NSJSONSerialization dataWithJSONObject:devices options:0 error:nil]; return json?strdup([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String):NULL;
+        IOObjectRelease(it); return copy_json_data([NSJSONSerialization dataWithJSONObject:devices options:0 error:nil]);
     }
 }
 char *on_monitor_format(const char *locale,double value,uint32_t kind) {
@@ -339,7 +373,6 @@ _Static_assert(sizeof(OnSocketInfo) == 108, "OnSocketInfo ABI layout mismatch");
 int on_monitor_socket_info(int32_t pid, int32_t fd, OnSocketInfo *out) {
     if (!out) return 0;
     struct socket_fdinfo si;
-    memset(&si, 0, sizeof(si));
     int n = proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si));
     if (n != (int)sizeof(si)) return 0;
     int family = si.psi.soi_family;

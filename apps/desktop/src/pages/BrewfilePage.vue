@@ -166,6 +166,15 @@ async function installAll() {
         <li
           v-for="(item, index) in brewfile.items"
           :key="item.token"
+          v-memo="[
+            item.kind,
+            item.token,
+            index,
+            index === brewfile.items.length - 1,
+            dragging === index,
+            data?.get(item.token),
+            appLocale
+          ]"
           class="px-16px"
           :class="dragging === index ? 'opacity-50' : ''"
           draggable="true"

@@ -46,12 +46,16 @@ watch(
 type Source = 'all' | 'catalog' | 'appstore';
 const SOURCES: readonly Source[] = ['all', 'catalog', 'appstore'];
 const source = ref<Source>(SOURCES.find(value => value === route.query.source) ?? 'all');
-watch([query, source], ([value, from]) => {
-  const next: Record<string, string> = {};
-  if (value) next.q = value;
-  if (value && from !== 'all') next.source = from;
-  void router.replace({ query: next });
-});
+watch(
+  [query, source],
+  ([value, from]) => {
+    const next: Record<string, string> = {};
+    if (value) next.q = value;
+    if (value && from !== 'all') next.source = from;
+    void router.replace({ query: next });
+  },
+  { flush: 'post' }
+);
 
 const mas = useMasStore();
 void mas.loadStatus().catch(() => undefined);
@@ -114,7 +118,14 @@ const subtitle = computed(() =>
     ? t('search.results', { q: shown.value.q, count: shown.value.result.total }, { plural: shown.value.result.total })
     : '\u00a0'
 );
-const disabledOf = (token: string) => shown.value?.result.items.find(hit => hit.item.token === token)?.item.disabled;
+const disabledTokens = computed(() => {
+  const set = new Set<string>();
+  for (const hit of shown.value?.result.items ?? []) {
+    if (hit.item.disabled) set.add(hit.item.token);
+  }
+  return set;
+});
+const disabledOf = (token: string) => disabledTokens.value.has(token);
 
 const sourceOptions = computed<OnSegmentedOption<Source>[]>(() => [
   { value: 'all', label: t('search.sources.all') },

@@ -138,6 +138,7 @@ const chip = computed(() => {
 
 <template>
   <div
+    style="content-visibility: auto; contain-intrinsic-size: auto 48px"
     class="group flex min-h-36px items-center gap-10px border-t border-t-solid border-line-subtle py-6px pl-76px pr-12px hover:bg-component-item-active"
   >
     <OnCheckbox

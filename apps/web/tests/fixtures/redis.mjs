@@ -37,6 +37,20 @@ export async function redisFixture(t) {
       case 'del':
       case 'unlink':
         return `:${args.slice(1).filter(item => values.delete(item)).length}\r\n`;
+      case 'scan': {
+        let pattern = '*';
+        for (let i = 2; i < args.length - 1; i++) {
+          if (args[i].toLowerCase() === 'match') pattern = args[i + 1];
+        }
+        const regex = new RegExp(
+          `^${pattern
+            .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+            .replace(/\*/g, '.*')
+            .replace(/\?/g, '.')}$`
+        );
+        const matched = [...values.keys()].filter(item => regex.test(item));
+        return `*2\r\n${bulk('0')}*${matched.length}\r\n${matched.map(bulk).join('')}`;
+      }
       case 'quit':
         return '+OK\r\n';
       default:

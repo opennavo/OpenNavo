@@ -35,6 +35,8 @@ pub fn install(app: &tauri::AppHandle) {
         })
         .collect();
     let (sender, receiver) = mpsc::sync_channel(1);
+    let startup_dirty = Arc::new(AtomicBool::new(false));
+    let downloads_dirty = Arc::new(AtomicBool::new(false));
     // BTM stores as they are now; the system's own rewrites leave these unchanged.
     let stores: BTreeMap<PathBuf, u64> = btm_roots(&home)
         .iter()
@@ -49,20 +51,36 @@ pub fn install(app: &tauri::AppHandle) {
         .collect();
     let stores = std::sync::Mutex::new(stores);
     let relevant_home = home.clone();
+    let notify_sender = sender.clone();
+    let startup_dirty_cb = startup_dirty.clone();
+    let downloads_dirty_cb = downloads_dirty.clone();
     let stream = crate::uninstall::fsevents::watch_paths(
         paths,
         sender,
-        Box::new(move |path| match startup_relevant(path, &relevant_home) {
-            StartupChange::No => false,
-            StartupChange::Yes => true,
-            // An unreadable store is one the scan cannot see either.
-            StartupChange::IfBtmChanged => super::startup::btm_fingerprint(path, Some(&own_data))
-                .is_some_and(|print| {
-                    stores
-                        .lock()
-                        .map(|mut stores| stores.insert(path.to_owned(), print) != Some(print))
-                        .unwrap_or(true)
-                }),
+        Box::new(move |path| {
+            if download_relevant(path, &relevant_home) {
+                downloads_dirty_cb.store(true, Ordering::Release);
+                let _ = notify_sender.try_send(());
+                return false;
+            }
+            let changed = match startup_relevant(path, &relevant_home) {
+                StartupChange::No => false,
+                StartupChange::Yes => true,
+                // An unreadable store is one the scan cannot see either.
+                StartupChange::IfBtmChanged => {
+                    super::startup::btm_fingerprint(path, Some(&own_data)).is_some_and(|print| {
+                        stores
+                            .lock()
+                            .map(|mut stores| stores.insert(path.to_owned(), print) != Some(print))
+                            .unwrap_or(true)
+                    })
+                }
+            };
+            if changed {
+                startup_dirty_cb.store(true, Ordering::Release);
+                let _ = notify_sender.try_send(());
+            }
+            false
         }),
     );
     let stop = Arc::new(AtomicBool::new(false));
@@ -138,10 +156,13 @@ pub fn install(app: &tauri::AppHandle) {
             seen.extend(snapshot.items.into_iter().map(|i| i.id));
         }
         let mut downloads = downloads::DownloadWatch::default();
-        for path in downloads.reconcile(service.download_candidates()) {
+        let initial_candidates = service.download_candidates();
+        let mut was_monitoring_downloads = initial_candidates.is_some();
+        for path in downloads.reconcile(initial_candidates) {
             downloads.ready(&path, Some(watch_started), Instant::now());
         }
         downloads.finish_poll();
+        let mut last_downloads_poll = Instant::now();
         let mut last_scan = Instant::now();
         let mut pending = false;
         let mut alerts_were_enabled = service
@@ -152,10 +173,22 @@ pub fn install(app: &tauri::AppHandle) {
         let mut last_schedule = Instant::now() - Duration::from_secs(60);
         let mut last_db = Instant::now() - Duration::from_secs(60);
         while !stopped.load(Ordering::Acquire) {
-            if wait_for_change(&receiver, Duration::from_secs(1)) {
-                pending = true;
+            let poll_interval = next_poll_interval(
+                was_monitoring_downloads,
+                downloads.has_unprocessed(),
+                pending,
+                alerts_were_enabled,
+                last_scan.elapsed(),
+                last_downloads_poll.elapsed(),
+                last_schedule.elapsed(),
+            );
+            if wait_for_change(&receiver, poll_interval) {
                 while receiver.try_recv().is_ok() {}
             }
+            if startup_dirty.swap(false, Ordering::AcqRel) {
+                pending = true;
+            }
+            let downloads_fs_changed = downloads_dirty.swap(false, Ordering::AcqRel);
             let Ok(settings) = service.settings.read().map(|s| s.clone()) else {
                 continue;
             };
@@ -175,30 +208,48 @@ pub fn install(app: &tauri::AppHandle) {
                 // fallback immediately due. Failed scans also retry at this interval.
                 last_scan = Instant::now();
             }
-            for path in downloads.reconcile(service.download_candidates()) {
-                if !downloads.ready(&path, None, Instant::now()) {
-                    continue;
+            let want_watch_downloads = settings.av_consent && settings.watch_downloads;
+            let downloads_periodic_due = last_downloads_poll.elapsed() >= Duration::from_secs(30);
+            // Poll ~/Downloads on FSEvents wakeup, at 1 Hz only while download monitoring is active and an
+            // unsettled download is stabilizing, when download monitoring is freshly enabled, or on the 30s fallback cadence.
+            let should_poll_downloads = should_poll_downloads_now(
+                downloads_fs_changed,
+                was_monitoring_downloads,
+                downloads.has_unprocessed(),
+                downloads_periodic_due,
+                want_watch_downloads,
+            );
+            if should_poll_downloads {
+                last_downloads_poll = Instant::now();
+                let candidates = service.download_candidates();
+                was_monitoring_downloads = candidates.is_some();
+                for path in downloads.reconcile(candidates) {
+                    if !downloads.ready(&path, None, Instant::now()) {
+                        continue;
+                    }
+                    let verified = if let Ok(Some(token)) = service.recent_download_token(&path) {
+                        service.download_detected(&path, token.clone()).is_ok()
+                            && service.download_verify(path.clone(), Some(token)).is_ok()
+                    } else if settings.av_consent && settings.watch_downloads {
+                        service
+                            .download_verify(path.clone(), None)
+                            .map(|verdict| {
+                                if let Some(signature) =
+                                    verdict.av.as_ref().and_then(|av| av.signature.as_deref())
+                                {
+                                    notify_threat(&path, signature, &settings);
+                                }
+                            })
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    downloads.finish(&path, verified, Instant::now());
                 }
-                let verified = if let Ok(Some(token)) = service.recent_download_token(&path) {
-                    service.download_detected(&path, token.clone()).is_ok()
-                        && service.download_verify(path.clone(), Some(token)).is_ok()
-                } else if settings.av_consent && settings.watch_downloads {
-                    service
-                        .download_verify(path.clone(), None)
-                        .map(|verdict| {
-                            if let Some(signature) =
-                                verdict.av.as_ref().and_then(|av| av.signature.as_deref())
-                            {
-                                notify_threat(&path, signature, &settings);
-                            }
-                        })
-                        .is_ok()
-                } else {
-                    false
-                };
-                downloads.finish(&path, verified, Instant::now());
+                downloads.finish_poll();
+            } else if !want_watch_downloads {
+                was_monitoring_downloads = false;
             }
-            downloads.finish_poll();
             if last_schedule.elapsed() >= Duration::from_secs(30) {
                 last_schedule = Instant::now();
                 if settings.av_schedule != AvSchedule::Off {
@@ -294,6 +345,14 @@ fn btm_roots(home: &std::path::Path) -> [std::path::PathBuf; 2] {
         "/private/var/db/com.apple.backgroundtaskmanagement".into(),
         home.join("Library/Application Support/com.apple.backgroundtaskmanagementagent"),
     ]
+}
+
+pub(crate) fn download_relevant(path: &std::path::Path, home: &std::path::Path) -> bool {
+    let path = path
+        .strip_prefix("/System/Volumes/Data")
+        .map(|p| std::path::Path::new("/").join(p))
+        .unwrap_or_else(|_| path.to_owned());
+    path.starts_with(home.join("Downloads"))
 }
 
 /// Event paths that can add, remove or change a startup item. The watched
@@ -405,6 +464,42 @@ pub(crate) fn startup_relevant(path: &std::path::Path, home: &std::path::Path) -
         );
     }
     StartupChange::No
+}
+
+fn next_poll_interval(
+    monitoring_downloads: bool,
+    has_unprocessed_downloads: bool,
+    pending_startup: bool,
+    alerts_enabled: bool,
+    since_last_scan: std::time::Duration,
+    since_last_downloads_poll: std::time::Duration,
+    since_last_schedule: std::time::Duration,
+) -> std::time::Duration {
+    use std::time::Duration;
+    if monitoring_downloads && has_unprocessed_downloads {
+        Duration::from_secs(1)
+    } else if pending_startup && alerts_enabled {
+        Duration::from_secs(3)
+            .saturating_sub(since_last_scan)
+            .max(Duration::from_millis(100))
+    } else {
+        let due_in = Duration::from_secs(30)
+            .saturating_sub(since_last_downloads_poll.max(since_last_schedule));
+        due_in.max(Duration::from_secs(1))
+    }
+}
+
+fn should_poll_downloads_now(
+    downloads_fs_changed: bool,
+    monitoring_downloads: bool,
+    has_unprocessed_downloads: bool,
+    downloads_periodic_due: bool,
+    want_watch_downloads: bool,
+) -> bool {
+    downloads_fs_changed
+        || (monitoring_downloads && has_unprocessed_downloads)
+        || downloads_periodic_due
+        || (want_watch_downloads && !monitoring_downloads)
 }
 
 #[cfg(test)]
@@ -609,5 +704,52 @@ mod tests {
         ] {
             assert!(!check(path), "{path}");
         }
+        for path in [
+            "/Users/u/Downloads",
+            "/Users/u/Downloads/file.zip",
+            "/Users/u/Downloads/Tool.app/Contents/Info.plist",
+            "/System/Volumes/Data/Users/u/Downloads/file.zip",
+        ] {
+            assert!(super::download_relevant(Path::new(path), home), "{path}");
+        }
+        for path in [
+            "/Users/u/Downloads2/file.zip",
+            "/Users/other/Downloads/file.zip",
+            "/Users/u/Documents/file.zip",
+        ] {
+            assert!(!super::download_relevant(Path::new(path), home), "{path}");
+        }
+    }
+
+    #[test]
+    fn unprocessed_downloads_do_not_force_1hz_polling_after_monitoring_window_ends() {
+        use std::time::Duration;
+        let idle = super::next_poll_interval(
+            false,
+            true,
+            false,
+            false,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        );
+        assert_eq!(idle, Duration::from_secs(25));
+        assert!(!super::should_poll_downloads_now(
+            false, false, true, false, false
+        ));
+
+        let active = super::next_poll_interval(
+            true,
+            true,
+            false,
+            false,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        );
+        assert_eq!(active, Duration::from_secs(1));
+        assert!(super::should_poll_downloads_now(
+            false, true, true, false, false
+        ));
     }
 }

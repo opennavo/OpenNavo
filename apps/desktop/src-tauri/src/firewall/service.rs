@@ -230,12 +230,12 @@ impl Service {
         if self.is_stopped() {
             return Err(failure(FirewallErrorCode::Disconnected));
         }
-        let value = self.bridge.request(request)?;
+        let value = bridge::call_typed(self.bridge.as_ref(), request)?;
         if self.is_stopped() {
             self.bridge.disconnect();
             return Err(failure(FirewallErrorCode::Disconnected));
         }
-        serde_json::from_value(value).map_err(|_| failure(FirewallErrorCode::Disconnected))
+        Ok(value)
     }
     fn available(&self) -> Result<FirewallStatus, AppError> {
         let status = bridge::status(self.bridge.as_ref())?;

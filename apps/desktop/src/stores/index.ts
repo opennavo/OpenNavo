@@ -1,7 +1,10 @@
 import { watch } from 'vue';
 import { applyThemePreference } from '@opennavo/ui';
+import { useToasts } from '@/composables/useToasts';
+import { i18n } from '@/i18n';
 import { useStateSubscriptions } from './stateSubscriptions';
-import { events } from '@/ipc/client';
+import { IpcError, events } from '@/ipc/client';
+import { updateErrorKey } from '@/ipc/updateErrors';
 import { useCatalogStore } from './catalog';
 import { useCleanupStore } from './cleanup';
 import { useSecurityStore } from './security';
@@ -35,6 +38,81 @@ export {
   useUpdatesStore
 };
 
+import type { FirewallEvent } from '@/ipc/bindings';
+
+interface ScheduledFrame {
+  kind: 'raf' | 'timeout';
+  id: number;
+}
+
+const MAX_PENDING_LOG_LINES = 200;
+const MAX_PENDING_FW_EVENTS = 1000;
+
+function scheduleNextFrame(cb: () => void): ScheduledFrame {
+  const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  if (!hidden && typeof requestAnimationFrame === 'function') {
+    return { kind: 'raf', id: requestAnimationFrame(cb) };
+  }
+  return { kind: 'timeout', id: setTimeout(cb, 16) as unknown as number };
+}
+
+function cancelScheduledFrame(handle: ScheduledFrame | null): null {
+  if (!handle) return null;
+  if (handle.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(handle.id);
+  } else {
+    clearTimeout(handle.id);
+  }
+  return null;
+}
+
+/**
+ * Leading-edge + trailing-animation-frame coalescer for high-frequency progress streams.
+ * First event in an idle frame applies synchronously (0ms latency & deterministic test semantics);
+ * subsequent bursts within the same frame coalesce to the latest payload and flush once on rAF
+ * (or 16ms timer fallback while the document is hidden).
+ */
+function createLatestFrameCoalescer<T>(apply: (payload: T) => void) {
+  let frame: ScheduledFrame | null = null;
+  let pending: T | null = null;
+  let hasPending = false;
+
+  function onFrame() {
+    frame = null;
+    if (!hasPending) return;
+    const value = pending as T;
+    pending = null;
+    hasPending = false;
+    apply(value);
+  }
+
+  return {
+    push(payload: T) {
+      if (frame === null) {
+        apply(payload);
+        frame = scheduleNextFrame(onFrame);
+      } else {
+        pending = payload;
+        hasPending = true;
+      }
+    },
+    flush() {
+      frame = cancelScheduledFrame(frame);
+      if (hasPending) {
+        const value = pending as T;
+        pending = null;
+        hasPending = false;
+        apply(value);
+      }
+    },
+    dispose() {
+      frame = cancelScheduledFrame(frame);
+      pending = null;
+      hasPending = false;
+    }
+  };
+}
+
 /** Subscribe to Rust events (06 §5.3) and load initial state once before mounting. */
 export function startLocalState() {
   return useStateSubscriptions().start('local', async register => {
@@ -57,9 +135,108 @@ export function startLocalState() {
     const prompt = usePermissionPromptStore();
     const permissions = usePermissionsStore();
 
+    const cleanupProgressBatch = createLatestFrameCoalescer((payload: Parameters<typeof cleanup.applyProgress>[0]) =>
+      cleanup.applyProgress(payload)
+    );
+    const uninstallProgressBatch = createLatestFrameCoalescer(
+      (payload: Parameters<typeof uninstall.applyProgress>[0]) => uninstall.applyProgress(payload)
+    );
+    const avProgressBatch = createLatestFrameCoalescer((payload: Parameters<typeof security.applyProgress>[0]) =>
+      security.applyProgress(payload)
+    );
+
+    // Per-task log line coalescer: first log chunk applies immediately; intra-frame bursts batch per taskId.
+    let logFrame: ScheduledFrame | null = null;
+    const pendingLogs = new Map<string, string[]>();
+    const flushLogs = () => {
+      logFrame = cancelScheduledFrame(logFrame);
+      if (!pendingLogs.size) return;
+      const entries = [...pendingLogs.entries()];
+      pendingLogs.clear();
+      for (const [id, lines] of entries) {
+        tasks.appendLog({ id, lines });
+      }
+    };
+    const pushLog = (payload: { id: string; lines: string[] }) => {
+      if (logFrame === null) {
+        tasks.appendLog(payload);
+        logFrame = scheduleNextFrame(() => {
+          logFrame = null;
+          flushLogs();
+        });
+      } else {
+        const buf = pendingLogs.get(payload.id);
+        if (buf) {
+          buf.push(...payload.lines);
+          if (buf.length > MAX_PENDING_LOG_LINES) {
+            buf.splice(0, buf.length - MAX_PENDING_LOG_LINES);
+          }
+        } else {
+          pendingLogs.set(
+            payload.id,
+            payload.lines.length > MAX_PENDING_LOG_LINES
+              ? payload.lines.slice(-MAX_PENDING_LOG_LINES)
+              : [...payload.lines]
+          );
+        }
+      }
+    };
+
+    // Firewall activity batcher: leading-edge immediate + trailing-frame merge under heavy traffic.
+    // Buffered trailing events are keyed by event.id so multi-batch coalescing never emits duplicate row keys.
+    let fwFrame: ScheduledFrame | null = null;
+    const pendingFwEvents = new Map<string, FirewallEvent>();
+    const clearPendingFwActivity = () => {
+      fwFrame = cancelScheduledFrame(fwFrame);
+      pendingFwEvents.clear();
+    };
+    const flushFwActivity = () => {
+      fwFrame = cancelScheduledFrame(fwFrame);
+      if (!pendingFwEvents.size) return;
+      const batch = [...pendingFwEvents.values()];
+      pendingFwEvents.clear();
+      if (firewall.followsActivity()) {
+        firewall.applyActivity(batch);
+      }
+    };
+    const pushFwActivity = (incoming: FirewallEvent[]) => {
+      if (!firewall.followsActivity()) {
+        clearPendingFwActivity();
+        return;
+      }
+      if (fwFrame === null) {
+        firewall.applyActivity(incoming);
+        fwFrame = scheduleNextFrame(() => {
+          fwFrame = null;
+          flushFwActivity();
+        });
+      } else {
+        for (const event of incoming) {
+          if (pendingFwEvents.has(event.id)) {
+            pendingFwEvents.delete(event.id);
+          } else if (pendingFwEvents.size >= MAX_PENDING_FW_EVENTS) {
+            const oldest = pendingFwEvents.keys().next().value;
+            if (oldest !== undefined) pendingFwEvents.delete(oldest);
+          }
+          pendingFwEvents.set(event.id, event);
+        }
+      }
+    };
+
+    await register(firewall.onActivityCleared(clearPendingFwActivity));
+    await register(() => {
+      cleanupProgressBatch.dispose();
+      uninstallProgressBatch.dispose();
+      avProgressBatch.dispose();
+      logFrame = cancelScheduledFrame(logFrame);
+      pendingLogs.clear();
+      clearPendingFwActivity();
+    });
+
     await Promise.all([
       register(
         events.taskUpdated.listen(event => {
+          flushLogs();
           tasks.applyUpdate(event.payload);
           prompt.observe(event.payload);
         })
@@ -70,21 +247,31 @@ export function startLocalState() {
           void localApps.load().catch(() => undefined);
         })
       ),
-      register(events.taskLog.listen(event => tasks.appendLog(event.payload))),
+      register(events.taskLog.listen(event => pushLog(event.payload))),
       register(events.libraryChanged.listen(() => void library.load().catch(() => undefined))),
       register(events.localAppsChanged.listen(event => localApps.changed(event.payload.reason))),
       register(
         events.uninstallScanProgress.listen(event => {
-          uninstall.applyProgress(event.payload);
+          uninstallProgressBatch.push(event.payload);
         })
       ),
-      register(events.cleanupScanProgress.listen(event => cleanup.applyProgress(event.payload))),
-      register(events.cleanupChanged.listen(event => cleanup.applySummary(event.payload))),
+      register(events.cleanupScanProgress.listen(event => cleanupProgressBatch.push(event.payload))),
+      register(
+        events.cleanupChanged.listen(event => {
+          cleanupProgressBatch.flush();
+          cleanup.applySummary(event.payload);
+        })
+      ),
       register(events.monitorSample.listen(event => monitor.applySample(event.payload))),
       register(events.fanChanged.listen(event => monitor.applyFanChange(event.payload))),
       register(events.securityChanged.listen(event => security.changed(event.payload))),
-      register(events.avProgress.listen(event => security.applyProgress(event.payload))),
-      register(events.avFinished.listen(event => security.applyFinished(event.payload))),
+      register(events.avProgress.listen(event => avProgressBatch.push(event.payload))),
+      register(
+        events.avFinished.listen(event => {
+          avProgressBatch.flush();
+          security.applyFinished(event.payload);
+        })
+      ),
       register(events.startupAdded.listen(event => security.applyAdded(event.payload.items))),
       register(events.avSchedule.listen(() => void security.loadSchedule().catch(() => undefined))),
       register(events.appSignaturesChanged.listen(event => security.applySignatureChanges(event.payload.apps))),
@@ -96,11 +283,33 @@ export function startLocalState() {
       ),
       register(events.firewallStatus.listen(event => firewall.applyStatus(event.payload))),
       register(events.firewallAlerts.listen(event => firewall.applyAlerts(event.payload.alerts))),
-      register(events.firewallChanged.listen(event => firewall.applyChanged(event.payload.what))),
-      register(events.firewallActivity.listen(event => firewall.applyActivity(event.payload.events))),
+      register(
+        events.firewallChanged.listen(event => {
+          flushFwActivity();
+          firewall.applyChanged(event.payload.what);
+        })
+      ),
+      register(events.firewallActivity.listen(event => pushFwActivity(event.payload.events))),
       register(events.downloadDetected.listen(event => downloads.detected(event.payload))),
       register(events.downloadVerified.listen(event => downloads.verified(event.payload))),
       register(events.updatesChanged.listen(() => void updates.load().catch(() => undefined))),
+      register(
+        updates.listenRequested(error => {
+          const description =
+            error instanceof IpcError
+              ? i18n.global.te(updateErrorKey(error))
+                ? i18n.global.t(updateErrorKey(error))
+                : error.message
+              : error instanceof Error
+                ? error.message
+                : String(error);
+          useToasts().push({
+            tone: 'danger',
+            title: i18n.global.t('errors.actionFailed'),
+            description
+          });
+        })
+      ),
       register(
         events.appstoreChanged.listen(event => {
           mas.changed(event.payload.reason);

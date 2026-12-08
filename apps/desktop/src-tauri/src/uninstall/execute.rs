@@ -38,7 +38,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub trait FileActions: Send + Sync {
@@ -699,17 +699,16 @@ pub async fn run(
             shared_cache: None,
         };
         let q = queue.clone();
+        let sink = engine.sink.clone();
         let id = task.id.clone();
         let result = crate::blocking(move || {
             crate::brew::pty::execute(request, move |lines, _| {
-                for line in lines {
-                    let _ = q.uninstall_progress(
-                        &id,
-                        TaskPhase::Uninstalling,
-                        1,
-                        20.0,
-                        Some(line.clone()),
-                    );
+                if !lines.is_empty() {
+                    (sink)(crate::events::CoreEvent::Log(TaskLogEvent {
+                        id: id.clone(),
+                        lines: lines.to_vec(),
+                    }));
+                    let _ = q.uninstall_progress(&id, TaskPhase::Uninstalling, 1, 20.0, None);
                 }
             })
         })
@@ -1070,6 +1069,7 @@ fn execute_items(
             }
         }
     }
+    let mut throttle = UserProgressThrottle::new(context);
     for (index, (item, action, snapshot)) in users.into_iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             break;
@@ -1085,16 +1085,15 @@ fn execute_items(
                 path: item.path.clone(),
                 reason,
             });
-            queue.uninstall_progress(
-                &task.id,
+            throttle.record(
                 TaskPhase::Cleaning,
                 2,
                 60.0 + 30.0 * index as f32 / total as f32,
-                Some(format!("skipped {:?} {}", reason, item.path)),
+                format!("skipped {:?} {}", reason, item.path),
             )?;
             continue;
         }
-        perform_user(
+        perform_user_inner(
             context,
             &item,
             &action,
@@ -1102,10 +1101,97 @@ fn execute_items(
             &root,
             60.0 + 30.0 * index as f32 / total as f32,
             &mut outcome,
+            Some(&mut throttle),
         )?;
     }
+    throttle.flush()?;
     Ok(outcome)
 }
+
+const USER_PROGRESS_THROTTLE: Duration = Duration::from_millis(85);
+
+struct UserProgressThrottle<'a> {
+    engine: &'a Engine,
+    queue: &'a TaskQueue,
+    task: &'a Task,
+    log_file: Option<fs::File>,
+    lines: Vec<String>,
+    pending: Option<(TaskPhase, u8, f32)>,
+    last_emit: Option<Instant>,
+}
+impl<'a> UserProgressThrottle<'a> {
+    fn new(context: &ExecutionContext<'a>) -> Self {
+        Self {
+            engine: context.engine,
+            queue: context.queue,
+            task: context.task,
+            log_file: None,
+            lines: Vec::new(),
+            pending: None,
+            last_emit: None,
+        }
+    }
+    fn record(
+        &mut self,
+        phase: TaskPhase,
+        step: u8,
+        percent: f32,
+        line: String,
+    ) -> Result<(), AppError> {
+        let Some(log_path) = self.task.log_path.as_deref() else {
+            return self
+                .queue
+                .uninstall_progress(&self.task.id, phase, step, percent, Some(line));
+        };
+        if self.log_file.is_none() {
+            let path = Path::new(log_path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.append(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+            }
+            self.log_file = Some(options.open(path)?);
+        }
+        if let Some(file) = self.log_file.as_mut() {
+            writeln!(file, "{line}")?;
+        }
+        self.lines.push(line);
+        self.pending = Some((phase, step, percent));
+        if self
+            .last_emit
+            .is_none_or(|t| t.elapsed() >= USER_PROGRESS_THROTTLE)
+        {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), AppError> {
+        if !self.lines.is_empty() {
+            let lines = std::mem::take(&mut self.lines);
+            (self.engine.sink)(crate::events::CoreEvent::Log(TaskLogEvent {
+                id: self.task.id.clone(),
+                lines,
+            }));
+        }
+        if let Some((phase, step, percent)) = self.pending.take() {
+            self.queue
+                .uninstall_progress(&self.task.id, phase, step, percent, None)?;
+        }
+        self.last_emit = Some(Instant::now());
+        Ok(())
+    }
+}
+impl Drop for UserProgressThrottle<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 fn perform_user(
     context: &ExecutionContext<'_>,
     item: &PlanItem,
@@ -1114,6 +1200,38 @@ fn perform_user(
     root: &Path,
     percent: f32,
     outcome: &mut UninstallOutcome,
+) -> Result<(), AppError> {
+    perform_user_inner(
+        context, item, action, snapshot, root, percent, outcome, None,
+    )
+}
+
+fn emit_user_progress(
+    throttle: &mut Option<&mut UserProgressThrottle<'_>>,
+    queue: &TaskQueue,
+    task_id: &str,
+    phase: TaskPhase,
+    step: u8,
+    percent: f32,
+    line: String,
+) -> Result<(), AppError> {
+    if let Some(throttle) = throttle.as_deref_mut() {
+        throttle.record(phase, step, percent, line)
+    } else {
+        queue.uninstall_progress(task_id, phase, step, percent, Some(line))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_user_inner(
+    context: &ExecutionContext<'_>,
+    item: &PlanItem,
+    action: &ItemAction,
+    snapshot: &Snapshot,
+    root: &Path,
+    percent: f32,
+    outcome: &mut UninstallOutcome,
+    mut throttle: Option<&mut UserProgressThrottle<'_>>,
 ) -> Result<(), AppError> {
     let ExecutionContext {
         engine,
@@ -1131,12 +1249,14 @@ fn perform_user(
     match act_user(engine, item, action, snapshot, mode, root) {
         Ok(Acted::Kept) => {
             manifest::finish(&engine.database, &task.id, &item.id, "kept", None, snapshot)?;
-            queue.uninstall_progress(
+            emit_user_progress(
+                &mut throttle,
+                queue,
                 &task.id,
                 phase,
                 step,
                 percent,
-                Some(format!("kept (not empty) {}", item.path)),
+                format!("kept (not empty) {}", item.path),
             )?;
         }
         Ok(acted) => {
@@ -1169,12 +1289,14 @@ fn perform_user(
             } else {
                 outcome.deleted += 1;
             }
-            queue.uninstall_progress(
+            emit_user_progress(
+                &mut throttle,
+                queue,
                 &task.id,
                 phase,
                 step,
                 percent,
-                Some(format!(
+                format!(
                     "{} {}",
                     if destination.is_some() {
                         "trashed"
@@ -1182,7 +1304,7 @@ fn perform_user(
                         "deleted"
                     },
                     item.path
-                )),
+                ),
             )?;
         }
         Err(error) => {
@@ -1208,14 +1330,19 @@ fn perform_user(
                 path: item.path.clone(),
                 reason,
             });
-            queue.uninstall_progress(
+            emit_user_progress(
+                &mut throttle,
+                queue,
                 &task.id,
                 TaskPhase::Cleaning,
                 2,
                 percent,
-                Some(format!("skipped {:?} {}", reason, item.path)),
+                format!("skipped {:?} {}", reason, item.path),
             )?;
             if item.required && item.category == ItemCategory::App {
+                if let Some(throttle) = throttle {
+                    throttle.flush()?;
+                }
                 queue.set_uninstall_outcome(&task.id, outcome.clone())?;
                 return Err(error);
             }

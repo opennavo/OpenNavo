@@ -172,7 +172,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     println!("SCAN elapsed_ms={}", started.elapsed().as_millis());
-    print_report(&report, &cleanup.cached(&report.report_id, 0)?);
+    let cached = cleanup.cached(&report.report_id, 0)?;
+    print_report(&report, &cached);
     Ok(())
 }
 

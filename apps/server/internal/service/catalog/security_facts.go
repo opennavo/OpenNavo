@@ -9,11 +9,7 @@ import (
 	"github.com/opennavo/opennavo/server/internal/facts"
 )
 
-func (s *PublicService) securityFacts(ctx context.Context, d *publicapi.PackageDetail, id int64, now time.Time) (map[string]any, error) {
-	records, err := s.Store.FactRecords(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+func (s *PublicService) securityFactsFromRecords(ctx context.Context, d *publicapi.PackageDetail, id int64, records []facts.Record, now time.Time) (map[string]any, error) {
 	identities := []any{}
 	vulnerabilities := []map[string]any{}
 	for _, r := range records {

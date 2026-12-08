@@ -308,4 +308,26 @@ describe('Keyboard focus', () => {
     focus.mockRestore();
     wrapper.unmount();
   });
+
+  it('Observes the scroll strip and every chip child in ResizeObserver so width changes update scroll arrows', () => {
+    const observed: Element[] = [];
+    class StubResizeObserver {
+      observe(target: Element) {
+        observed.push(target);
+      }
+      unobserve() {}
+      disconnect() {
+        observed.length = 0;
+      }
+    }
+    vi.stubGlobal('ResizeObserver', StubResizeObserver);
+    try {
+      const many = Array.from({ length: 24 }, (_, index) => ({ value: `cat-${index}`, label: `分类 ${index}` }));
+      const wrapper = mount(OnCategoryChips, { props: { modelValue: 'cat-0', items: many } });
+      expect(observed.length).toBe(many.length + 1);
+      wrapper.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

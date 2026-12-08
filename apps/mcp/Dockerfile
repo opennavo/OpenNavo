@@ -17,5 +17,5 @@ COPY --from=build --chown=10001:10001 /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 OPENNAVO_MCP_HOST=0.0.0.0 OPENNAVO_MCP_PORT=8790
 USER 10001:10001
 EXPOSE 8790
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD ["python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/healthz', timeout=2).close()"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD ["wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8790/healthz"]
 ENTRYPOINT ["opennavo-mcp"]

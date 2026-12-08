@@ -3,6 +3,7 @@ import type { SiteSettings } from '@opennavo/api';
 import { DEFAULT_CRAWLER_POLICY } from '@opennavo/shared';
 import {
   DEFAULT_SITE_SETTINGS,
+  SITE_SETTINGS_POLL_MS,
   SITE_SETTINGS_RETRY_MS,
   SITE_SETTINGS_TTL_MS,
   createSiteSettingsCache
@@ -79,6 +80,96 @@ describe('site settings cache', () => {
     resolve(settings(4));
     expect((await pending).map(value => value.revision)).toEqual([4, 4]);
     expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates settings invalidations across replicas within 2s while throttling signal checks', async () => {
+    let clock = 1000;
+    let currentRevision = 1;
+    let sharedSignal: number | undefined;
+    const loadA = vi.fn(async () => settings(currentRevision));
+    const loadB = vi.fn(async () => settings(currentRevision));
+    const readSignalB = vi.fn(async () => sharedSignal);
+    const onRemoteInvalidateB = vi.fn(async () => undefined);
+
+    const replicaA = createSiteSettingsCache(loadA, () => clock, {
+      readSignal: async () => sharedSignal,
+      writeSignal: async marker => {
+        sharedSignal = marker;
+      }
+    });
+    const replicaB = createSiteSettingsCache(loadB, () => clock, {
+      readSignal: readSignalB,
+      writeSignal: async marker => {
+        sharedSignal = marker;
+      },
+      onRemoteInvalidate: onRemoteInvalidateB
+    });
+
+    expect((await replicaA()).revision).toBe(1);
+    expect((await replicaB()).revision).toBe(1);
+    readSignalB.mockClear();
+
+    // Replica A receives /cache/invalidate with settings: true.
+    currentRevision = 2;
+    expect(await replicaA.reload()).toBe(true);
+    expect(sharedSignal).toBeGreaterThan(0);
+
+    // Within < SITE_SETTINGS_POLL_MS, Replica B does not poll Redis on every request.
+    clock += 500;
+    expect((await replicaB()).revision).toBe(1);
+    expect(readSignalB).not.toHaveBeenCalled();
+
+    // Once the 2s poll window elapses, Replica B observes the shared signal, reloads settings, and clears sitemaps.
+    clock += SITE_SETTINGS_POLL_MS;
+    expect((await replicaB()).revision).toBe(2);
+    expect(readSignalB).toHaveBeenCalledTimes(1);
+    expect(onRemoteInvalidateB).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries remote invalidation when reloadLocal or onRemoteInvalidate fails, and preserves signals emitted during cold start', async () => {
+    let clock = 1000;
+    let sharedSignal = 10;
+    let releaseCold!: (value: SiteSettings) => void;
+    const load = vi
+      .fn<() => Promise<SiteSettings>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            releaseCold = resolve;
+          })
+      )
+      .mockRejectedValueOnce(new Error('transient timeout'))
+      .mockResolvedValueOnce(settings(2))
+      .mockResolvedValueOnce(settings(2));
+
+    let failInvalidateOnce = true;
+    const onRemoteInvalidate = vi.fn(async () => {
+      if (failInvalidateOnce) {
+        failInvalidateOnce = false;
+        throw new Error('redis busy');
+      }
+    });
+
+    const replica = createSiteSettingsCache(load, () => clock, {
+      readSignal: async () => sharedSignal,
+      onRemoteInvalidate
+    });
+
+    // Cold start begins while signal is 10; sibling replica emits signal 20 before cold start resolves with revision 1.
+    const coldPromise = replica();
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    sharedSignal = 20;
+    releaseCold(settings(1));
+    expect((await coldPromise).revision).toBe(1);
+
+    // Next poll window observes signal 20 > 10; first attempt fails reloadLocal AND onRemoteInvalidate, so seenSignal stays 10.
+    clock += SITE_SETTINGS_POLL_MS;
+    expect((await replica()).revision).toBe(1);
+
+    // Subsequent poll retries signal 20, succeeds on both reloadLocal and onRemoteInvalidate, and advances to revision 2.
+    clock += SITE_SETTINGS_POLL_MS;
+    expect((await replica()).revision).toBe(2);
+    expect(onRemoteInvalidate).toHaveBeenCalledTimes(2);
   });
 });
 

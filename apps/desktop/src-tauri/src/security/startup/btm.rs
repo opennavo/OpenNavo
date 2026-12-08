@@ -71,26 +71,25 @@ fn invalid() -> AppError {
 impl Archive {
     pub fn parse(bytes: &[u8]) -> Result<Self, AppError> {
         let value: Value = plist::from_bytes(bytes).map_err(|_| invalid())?;
-        let d = value.as_dictionary().ok_or_else(invalid)?;
+        let mut d = value.into_dictionary().ok_or_else(invalid)?;
         if d.get("$archiver").and_then(Value::as_string) != Some("NSKeyedArchiver") {
             return Err(invalid());
         }
-        let objects = d
-            .get("$objects")
+        if d.get("$objects")
             .and_then(Value::as_array)
-            .ok_or_else(invalid)?
-            .clone();
-        if objects.len() > 200_000 {
+            .is_none_or(|objects| objects.len() > 200_000)
+        {
             return Err(invalid());
         }
-        Ok(Self {
-            objects,
-            top: d
-                .get("$top")
-                .and_then(Value::as_dictionary)
-                .ok_or_else(invalid)?
-                .clone(),
-        })
+        let objects = d
+            .remove("$objects")
+            .and_then(Value::into_array)
+            .ok_or_else(invalid)?;
+        let top = d
+            .remove("$top")
+            .and_then(Value::into_dictionary)
+            .ok_or_else(invalid)?;
+        Ok(Self { objects, top })
     }
     fn resolve<'a>(&'a self, v: &'a Value) -> Result<&'a Value, AppError> {
         match v.as_uid() {

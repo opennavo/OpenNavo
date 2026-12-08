@@ -101,6 +101,10 @@ impl DownloadWatch {
             }
         }
     }
+
+    pub(super) fn has_unprocessed(&self) -> bool {
+        self.files.values().any(|entry| !entry.processed)
+    }
 }
 
 #[cfg(test)]

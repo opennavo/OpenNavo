@@ -368,6 +368,27 @@ pub async fn confirmed_quit<R: tauri::Runtime>(
     }
     Ok(())
 }
+fn emit_quit_confirmation<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    lifecycle: &Arc<Lifecycle>,
+    core: &Arc<DesktopCore>,
+    counts: QuitRequested,
+) {
+    crate::deeplink::show_main(app);
+    (core.sink)(crate::events::CoreEvent::Quit(counts.clone()));
+    if let Some(router) = app.try_state::<Arc<crate::deeplink::Router>>()
+        && !router.is_ready()
+    {
+        let lifecycle = lifecycle.clone();
+        let sink = core.sink.clone();
+        router.when_ready(move || {
+            if lifecycle.confirmation_pending() {
+                (sink)(crate::events::CoreEvent::Quit(counts));
+            }
+        });
+    }
+}
+
 pub fn request_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) {
     let Some(lifecycle) = app.try_state::<Arc<Lifecycle>>() else {
         return;
@@ -389,8 +410,7 @@ pub fn request_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) {
         match counts {
             Ok(counts) => match lifecycle.inspected(counts) {
                 ExitDecision::Confirm(counts) => {
-                    crate::deeplink::show_main(&handle);
-                    (core.sink)(crate::events::CoreEvent::Quit(counts));
+                    emit_quit_confirmation(&handle, &lifecycle, &core, counts);
                 }
                 ExitDecision::Cleanup => finish_quit(handle, core, code).await,
                 ExitDecision::Pending => {}
@@ -428,8 +448,7 @@ pub fn terminate_requested<R: tauri::Runtime>(
         match crate::blocking(move || queue.prepare_exit()).await {
             Ok(counts) => match lifecycle.inspected(counts) {
                 ExitDecision::Confirm(counts) => {
-                    crate::deeplink::show_main(&handle);
-                    (core.sink)(crate::events::CoreEvent::Quit(counts));
+                    emit_quit_confirmation(&handle, &lifecycle, &core, counts);
                 }
                 ExitDecision::Cleanup => finish_quit(handle, core, 0).await,
                 // A concurrent confirmed quit owns cleanup and the retained reply.

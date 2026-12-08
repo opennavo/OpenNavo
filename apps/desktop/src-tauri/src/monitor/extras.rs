@@ -272,12 +272,19 @@ pub fn network(active: &Arc<AtomicBool>) -> Option<BTreeMap<u32, (u64, u64)>> {
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
+    let done_pair = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let reader_done = done_pair.clone();
     let reader = std::thread::Builder::new()
         .name("monitor-nettop-output".into())
         .spawn(move || {
             let mut bytes = Vec::new();
-            stdout.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
-            Some(bytes)
+            let ok = stdout.take(1024 * 1024).read_to_end(&mut bytes).is_ok();
+            let (lock, cvar) = &*reader_done;
+            if let Ok(mut finished) = lock.lock() {
+                *finished = true;
+                cvar.notify_all();
+            }
+            ok.then_some(bytes)
         });
     let Ok(reader) = reader else {
         let _ = child.kill();
@@ -285,6 +292,7 @@ pub fn network(active: &Arc<AtomicBool>) -> Option<BTreeMap<u32, (u64, u64)>> {
         return None;
     };
     let started = Instant::now();
+    let (lock, cvar) = &*done_pair;
     let success = loop {
         if !active.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(3) {
             let _ = child.kill();
@@ -293,7 +301,15 @@ pub fn network(active: &Arc<AtomicBool>) -> Option<BTreeMap<u32, (u64, u64)>> {
         }
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                if let Ok(guard) = lock.lock()
+                    && !*guard
+                {
+                    let _ = cvar.wait_timeout(guard, Duration::from_millis(100));
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -317,6 +333,7 @@ pub struct Network {
     active: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     cached: Arc<std::sync::Mutex<Option<NetworkSnapshot>>>,
+    ready: Arc<std::sync::Condvar>,
     launched: Option<Instant>,
     origin: Instant,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -327,6 +344,7 @@ impl Network {
             active,
             pending: Arc::new(AtomicBool::new(false)),
             cached: Arc::new(std::sync::Mutex::new(None)),
+            ready: Arc::new(std::sync::Condvar::new()),
             launched: None,
             origin: Instant::now(),
             worker: None,
@@ -350,6 +368,7 @@ impl Network {
             let active = self.active.clone();
             let pending = self.pending.clone();
             let cached = self.cached.clone();
+            let ready = self.ready.clone();
             let origin = self.origin;
             let job = std::thread::Builder::new()
                 .name("monitor-network".into())
@@ -366,6 +385,7 @@ impl Network {
                         };
                     }
                     pending.store(false, Ordering::Release);
+                    ready.notify_all();
                 });
             match job {
                 Ok(worker) => {
@@ -387,11 +407,28 @@ impl Network {
     /// keeps older rates visible while nettop is slow; the caller's first-diff state prevents that from spinning.
     fn wait_or_recent(&self, launched_at: u64) -> Option<NetworkSnapshot> {
         let deadline = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < deadline {
-            if let Some(snapshot) = self.recent().filter(|s| s.at >= launched_at) {
-                return Some(snapshot);
+        if let Ok(mut guard) = self.cached.lock() {
+            loop {
+                let now_ms = self.origin.elapsed().as_millis() as u64;
+                if let Some(snapshot) = guard
+                    .as_ref()
+                    .filter(|s| s.at >= launched_at && now_ms.saturating_sub(s.at) <= 5000)
+                {
+                    return Some(snapshot.clone());
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match self.ready.wait_timeout(guard, remaining) {
+                    Ok((next_guard, timeout)) => {
+                        guard = next_guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => return None,
+                }
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         self.recent()
     }

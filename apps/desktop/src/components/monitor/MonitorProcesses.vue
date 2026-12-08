@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { convertFileSrc, isTauri } from '@tauri-apps/api/core';
+import { cachedFileSrc } from '@/stores/localApps';
 import { OnAppIcon, OnButton, OnConfirm, OnSegmented } from '@opennavo/ui';
 import type { ProcessInfo } from '@/ipc/bindings';
 import { usePackageState } from '@/composables/usePackageState';
@@ -139,7 +139,7 @@ const coresText = (entry: ProcessInfo) => {
   if (order.value !== 'cpu' || !cores.value || entry.cpu * cores.value < 0.05) return '';
   return t('monitor.processes.cores', { value: f.decimal(entry.cpu * cores.value, 1) });
 };
-const icon = (entry: ProcessInfo) => (entry.iconPath && isTauri() ? convertFileSrc(entry.iconPath) : null);
+const icon = (entry: ProcessInfo) => cachedFileSrc(entry.iconPath);
 const tag = (entry: ProcessInfo) =>
   entry.kind === 'system'
     ? t('monitor.processes.system')

@@ -2,7 +2,7 @@ import { updateErrorKey } from '@/ipc/updateErrors';
 import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import type { GetState } from '@opennavo/ui';
-import type { Kind } from '@/ipc/bindings';
+import type { Kind, OutdatedItem } from '@/ipc/bindings';
 import { IpcError, commands, unwrap } from '@/ipc/client';
 import { useEnvStore, useLibraryStore, useTasksStore, useUpdatesStore } from '@/stores';
 import { useLinksStore } from '@/stores/links';
@@ -32,8 +32,7 @@ export function usePackageState() {
   const { t, te } = useI18n();
 
   /** The package's task, including an update an app delivers itself (plan §11.4), which runs as a local-app task. */
-  function taskOf(kind: Kind, token: string) {
-    const row = updates.find(kind, token);
+  function taskOf(kind: Kind, token: string, row: OutdatedItem | null = updates.find(kind, token) ?? null) {
     const routed = row && row.source !== 'homebrew' ? updateRequest(row).target : undefined;
     return tasks.forPackage(kind, token) ?? (routed ? tasks.forPackage(routed.kind, routed.token) : undefined);
   }
@@ -44,8 +43,8 @@ export function usePackageState() {
     if (kind === 'link') return { state: links.installed(token) ? 'open' : 'download' };
     // Without Homebrew, show Install Homebrew first and navigate to Welcome to install it (08 §10.15).
     if (env.info && !env.hasBrew) return { state: 'get', label: t('package.getNeedsBrew') };
-    const row = updates.find(kind, token);
-    const task = taskOf(kind, token);
+    const row = updates.find(kind, token) ?? null;
+    const task = taskOf(kind, token, row);
     if (task?.state === 'running') return { state: 'running', progress: tasks.shownPercent(task) };
     if (task?.state === 'queued') return { state: 'queued' };
     const installed = library.find(kind, token);

@@ -1,6 +1,7 @@
 """Thin tool mappings; Go handles writes, permissions, SSRF checks and restoration transactions."""
 
 from copy import deepcopy
+from functools import cache
 from typing import Any, Protocol, cast
 
 from fastmcp.tools.base import Tool, ToolResult
@@ -74,11 +75,34 @@ PARTIAL = {"category_update", "collection_update", "feature_upsert"}
 LEGACY = ("task_id", "fencing", "evidence_ids")
 
 
+@cache
+def _operation_metadata(
+    operation: str,
+) -> tuple[tuple[str, ...], bool, tuple[str, ...], frozenset[str], tuple[str, ...]]:
+    """Precomputed immutable schema key sets so execute() avoids regenerating JSON schemas."""
+    schema, body, _ = fields(operation)
+    props = schema.get("properties", {})
+    top_keys = tuple(key for key in props if key != "body")
+    has_body = "body" in props
+    body_props = body.get("properties", {})
+    body_keys = tuple(body_props.keys())
+    headers = frozenset(OPERATIONS[operation]["parameters"].get("header", []))
+    required = set(schema.get("required", []))
+    optional_param_snakes: list[str] = []
+    for key in [*OPERATIONS[operation]["parameters"]["query"], *headers]:
+        if key in required:
+            continue
+        if key in body_props and key not in headers:
+            continue
+        optional_param_snakes.append(snake(key))
+    return top_keys, has_body, body_keys, headers, tuple(optional_param_snakes)
+
+
 def operation_keys(spec: ToolSpec, operation: str) -> set[str]:
     """Arguments consumed by this operation or by the tool's local adapter."""
-    schema, body, _ = fields(operation)
-    keys = {snake(key) for key in schema.get("properties", {}) if key != "body"}
-    keys.update(snake(key) for key in body.get("properties", {}))
+    top_keys, _, body_keys, _, _ = _operation_metadata(operation)
+    keys = {snake(key) for key in top_keys}
+    keys.update(snake(key) for key in body_keys)
     keys.update(SELECTORS.get(spec.name, {}))
     if "id" in keys and any(
         OPERATIONS[op]["path"].startswith(("/packages/{id}", "/links/packages/{id}"))
@@ -145,14 +169,8 @@ def operation_cases(spec: ToolSpec) -> list[tuple[str, dict[str, Any]]]:
 def normalize_arguments(spec: ToolSpec, args: dict[str, Any]) -> None:
     """Optional parameter nulls mean omission; request-body nulls keep their meaning."""
     for operation in spec.operations:
-        schema, body, _ = fields(operation)
-        headers = OPERATIONS[operation]["parameters"].get("header", [])
-        for key in [*OPERATIONS[operation]["parameters"]["query"], *headers]:
-            if key in schema.get("required", []):
-                continue
-            if key in body.get("properties", {}) and key not in headers:
-                continue
-            name = snake(key)
+        _, _, _, _, optional_param_snakes = _operation_metadata(operation)
+        for name in optional_param_snakes:
             if name in args and args[name] in (None, ""):
                 args.pop(name)
 
@@ -509,18 +527,11 @@ def choose(spec: ToolSpec, args: dict[str, Any]) -> str:
 
 
 def values_for(operation: str, args: dict[str, Any]) -> dict[str, Any]:
-    schema, body, _ = fields(operation)
-    values = {
-        key: args[snake(key)]
-        for key in schema.get("properties", {})
-        if key != "body" and snake(key) in args
-    }
-    if "body" in schema.get("properties", {}):
-        headers = OPERATIONS[operation]["parameters"].get("header", [])
+    top_keys, has_body, body_keys, headers, _ = _operation_metadata(operation)
+    values: dict[str, Any] = {key: args[snake(key)] for key in top_keys if snake(key) in args}
+    if has_body:
         values["body"] = {
-            key: args[snake(key)]
-            for key in body.get("properties", {})
-            if snake(key) in args and key not in headers
+            key: args[snake(key)] for key in body_keys if snake(key) in args and key not in headers
         }
     return values
 
@@ -529,16 +540,31 @@ class InputValidator(Protocol):
     def validate(self, instance: Any) -> None: ...
 
 
+@cache
+def _compiled_tool(
+    spec: ToolSpec,
+) -> tuple[dict[str, Any], InputValidator, dict[str, frozenset[str]]]:
+    parameters = tool_schema(spec)
+    validator = cast(InputValidator, Draft202012Validator(parameters))
+    op_keys = {
+        operation: frozenset(operation_keys(spec, operation)) for operation in spec.operations
+    }
+    return parameters, validator, op_keys
+
+
 class AdapterTool(Tool):
     _spec: ToolSpec = PrivateAttr()
     _client: AgentClient = PrivateAttr()
     _authenticator: Authenticator = PrivateAttr()
+    _validator: InputValidator = PrivateAttr()
+    _operation_keys: dict[str, frozenset[str]] = PrivateAttr()
 
     def __init__(self, spec: ToolSpec, client: AgentClient, authenticator: Authenticator):
         summary = OPERATIONS[spec.operations[0]]["summary"]
+        parameters, validator, op_keys = _compiled_tool(spec)
         super().__init__(
             name=spec.name,
-            parameters=tool_schema(spec),
+            parameters=parameters,
             description=summary
             + "."
             + USAGE.get(spec.name, "")
@@ -561,6 +587,8 @@ class AdapterTool(Tool):
             ),
         )
         self._spec, self._client, self._authenticator = spec, client, authenticator
+        self._validator = validator
+        self._operation_keys = op_keys
 
     async def invoke(self, operation: str, values: dict[str, Any]) -> Any:
         if operation not in self._spec.operations:
@@ -591,7 +619,7 @@ class AdapterTool(Tool):
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
         try:
-            cast(InputValidator, Draft202012Validator(self.parameters)).validate(arguments)
+            self._validator.validate(arguments)
         except ValidationError as error:
             loc: list[str | int] = list(error.absolute_path)
             kind = str(error.validator)
@@ -603,9 +631,11 @@ class AdapterTool(Tool):
                     loc.append(missing)
                 kind = "missing"
             raise AgentError("1001", validation=field_detail(loc, kind, self.parameters)) from None
-        args = deepcopy(arguments)
+        args = dict(arguments)
         normalize_arguments(self._spec, args)
-        unused = args.keys() - operation_keys(self._spec, choose(self._spec, deepcopy(args)))
+        selected = choose(self._spec, dict(args))
+        allowed_keys = self._operation_keys.get(selected) or operation_keys(self._spec, selected)
+        unused = args.keys() - allowed_keys
         if unused:
             raise AgentError("1001", validation=f"field {sorted(unused)[0]}: unsupported_parameter")
         if (

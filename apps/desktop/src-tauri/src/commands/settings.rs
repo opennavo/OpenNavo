@@ -3,8 +3,9 @@ use std::sync::Arc;
 use tauri::State;
 #[tauri::command]
 #[specta::specta]
-pub fn settings_get(state: State<'_, Arc<DesktopCore>>) -> Result<Settings, AppError> {
-    state.current_settings()
+pub async fn settings_get(state: State<'_, Arc<DesktopCore>>) -> Result<Settings, AppError> {
+    let core = state.inner().clone();
+    crate::blocking(move || core.current_settings()).await
 }
 #[tauri::command]
 #[specta::specta]
@@ -38,13 +39,14 @@ fn set_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), AppError> 
 
 #[tauri::command]
 #[specta::specta]
-pub fn locale_get(state: State<'_, Arc<DesktopCore>>) -> Result<Locale, AppError> {
-    Ok(state.current_settings()?.locale)
+pub async fn locale_get(state: State<'_, Arc<DesktopCore>>) -> Result<Locale, AppError> {
+    let core = state.inner().clone();
+    crate::blocking(move || Ok(core.current_settings()?.locale)).await
 }
 #[tauri::command]
 #[specta::specta]
-pub fn system_locale_get() -> Result<Locale, AppError> {
-    Ok(crate::settings::system_locale())
+pub async fn system_locale_get() -> Result<Locale, AppError> {
+    crate::blocking(|| Ok(crate::settings::system_locale())).await
 }
 pub fn refresh_system(app: &tauri::AppHandle) {
     use tauri::Manager;

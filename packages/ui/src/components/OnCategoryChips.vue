@@ -53,11 +53,7 @@ async function onKeydown(event: KeyboardEvent) {
   if (linkMode.value || !isRovingKey(event.key)) return;
   event.preventDefault();
   const current = props.items.findIndex(item => item.value === props.modelValue);
-  const next = nextRovingIndex(
-    event.key,
-    current,
-    props.items.map(() => true)
-  );
+  const next = nextRovingIndex(event.key, current, Array<boolean>(props.items.length).fill(true));
   const item = props.items[next];
   if (!item) return;
   select(item.value);
@@ -69,13 +65,38 @@ async function onKeydown(event: KeyboardEvent) {
 // Hidden horizontal scrollbar plus vertical-only mouse wheels require edge arrows and mouse dragging when overflowing.
 const canScrollBack = ref(false);
 const canScrollForward = ref(false);
+let edgeFrame = 0;
+let edgeBurst = false;
+let edgeTrailing = false;
 
 function updateEdges() {
   const el = strip.value;
   if (!el) return;
+  const { scrollLeft, clientWidth, scrollWidth } = el;
   // Allow 1 px tolerance because zoom produces fractional scrollLeft that may never equal scrollWidth-clientWidth.
-  canScrollBack.value = el.scrollLeft > 1;
-  canScrollForward.value = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+  canScrollBack.value = scrollLeft > 1;
+  canScrollForward.value = scrollLeft + clientWidth < scrollWidth - 1;
+}
+
+function scheduleUpdateEdges() {
+  if (!edgeBurst) {
+    edgeBurst = true;
+    updateEdges();
+    queueMicrotask(() => {
+      edgeBurst = false;
+    });
+    if (edgeFrame === 0 && typeof requestAnimationFrame === 'function') {
+      edgeFrame = requestAnimationFrame(() => {
+        edgeFrame = 0;
+        if (edgeTrailing) {
+          edgeTrailing = false;
+          updateEdges();
+        }
+      });
+    }
+  } else {
+    edgeTrailing = true;
+  }
 }
 
 // Scroll 80% of viewport width, retaining some previous chips for context.
@@ -178,11 +199,11 @@ function observeContent() {
   if (!observer || !el) return;
   observer.disconnect();
   observer.observe(el);
-  for (const child of Array.from(el.children)) observer.observe(child);
+  for (const child of el.children) observer.observe(child);
 }
 
 onMounted(() => {
-  if (typeof ResizeObserver !== 'undefined') observer = new ResizeObserver(updateEdges);
+  if (typeof ResizeObserver !== 'undefined') observer = new ResizeObserver(scheduleUpdateEdges);
   observeContent();
   updateEdges();
   revealSelected('auto');
@@ -204,6 +225,10 @@ watch(
 
 onBeforeUnmount(() => {
   observer?.disconnect();
+  if (edgeFrame !== 0 && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(edgeFrame);
+    edgeFrame = 0;
+  }
   clearTimeout(swallowTimer);
 });
 </script>
@@ -243,7 +268,7 @@ onBeforeUnmount(() => {
       }"
       @keydown="onKeydown"
       @focusin="onFocusin"
-      @scroll.passive="updateEdges"
+      @scroll.passive="scheduleUpdateEdges"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="endPress"

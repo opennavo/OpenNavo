@@ -137,13 +137,19 @@ pub fn install(app: &tauri::AppHandle, sampler: Arc<Sampler>) {
                 && let (Ok(pointer), Some(object)) = (window.ns_window(), notification.object())
                 && pointer.cast_const() == (&*object as *const objc2::runtime::AnyObject).cast()
             {
-                sampler.set_window_visible("main", window.is_visible().unwrap_or(false));
+                sampler.set_window_visible("main", super::window_on_screen(&window));
             }
             if let Some(window) = ui.get_webview_window(super::POPOVER_LABEL)
                 && let (Ok(pointer), Some(object)) = (window.ns_window(), notification.object())
                 && pointer.cast_const() == (&*object as *const objc2::runtime::AnyObject).cast()
             {
                 super::popover::cancel_if_hidden(&ui);
+            }
+            if let Some(window) = ui.get_webview_window(crate::tray::LABEL)
+                && let (Ok(pointer), Some(object)) = (window.ns_window(), notification.object())
+                && pointer.cast_const() == (&*object as *const objc2::runtime::AnyObject).cast()
+            {
+                crate::tray::cancel_if_hidden(&ui);
             }
         },
     );

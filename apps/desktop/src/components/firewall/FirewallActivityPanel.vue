@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { formatRelativeTime } from '@opennavo/shared';
 import { OnAppIcon, OnButton, OnChip, OnConfirm, OnEmpty, OnSegmented, OnSkeleton } from '@opennavo/ui';
-import type { FirewallAction, FirewallEvent } from '@/ipc/bindings';
+import type { FirewallAction, FirewallEvent, FirewallRule } from '@/ipc/bindings';
 import { useAppLocale } from '@/composables/useAppLocale';
 import { usePackageState } from '@/composables/usePackageState';
 import { useToasts } from '@/composables/useToasts';
@@ -87,14 +87,61 @@ const detail = (event: FirewallEvent) =>
     .filter(Boolean)
     .join(' · ');
 
+const canonicalHostCache = new Map<string, string>();
+const MAX_CANONICAL_CACHE = 512;
+
+function canonicalHost(value: string): string {
+  const hit = canonicalHostCache.get(value);
+  if (hit !== undefined) return hit;
+  let parsed: string;
+  try {
+    // URL canonicalizes IPv6 compression; zones identify the local interface only.
+    const host = value.replace(/^\[|\]$/g, '').split('%')[0]!;
+    parsed = new URL(`http://${host.includes(':') ? `[${host}]` : host}`).hostname;
+  } catch {
+    parsed = value.toLowerCase().replace(/\.$/, '');
+  }
+  if (canonicalHostCache.size >= MAX_CANONICAL_CACHE) canonicalHostCache.clear();
+  canonicalHostCache.set(value, parsed);
+  return parsed;
+}
+
+const targetCache = new Map<
+  string,
+  {
+    ruleId: string | null;
+    appKey: string;
+    rule: FirewallRule | undefined;
+    remoteAddress: string;
+    remoteHost: string | null;
+    port: number;
+    blocklistId: string | null;
+    target: { remote: string; port: number } | null;
+  }
+>();
+const MAX_TARGET_CACHE = 1024;
+
 const rulesById = computed(() => new Map(store.rules.map(rule => [rule.id, rule])));
 /**
  * Where the opposite of what happened applies. Rust checks rules for an app and destination first, then rules for every
  * app, then block lists, and only then rules for a whole app: after one of the earlier ones decided a row, a rule for
  * the whole app would change nothing, so the row gets a rule for its own destination and port instead.
  */
-function targetOf(event: FirewallEvent) {
+function targetOf(event: FirewallEvent): { remote: string; port: number } | null {
   const rule = event.ruleId ? rulesById.value.get(event.ruleId) : undefined;
+  const cached = targetCache.get(event.id);
+  if (
+    cached &&
+    cached.ruleId === event.ruleId &&
+    cached.appKey === event.app.key &&
+    cached.rule === rule &&
+    cached.remoteAddress === event.remoteAddress &&
+    cached.remoteHost === event.remoteHost &&
+    cached.port === event.port &&
+    cached.blocklistId === event.blocklistId
+  ) {
+    return cached.target;
+  }
   const narrow =
     event.blocklistId !== null ||
     (event.ruleId !== null && (!rule || rule.app === null || rule.remote !== null || rule.port !== null));
@@ -107,24 +154,27 @@ function targetOf(event: FirewallEvent) {
     (!remote.includes('/') || remote.endsWith(remote.includes(':') ? '/128' : '/32'));
   const peer = remote?.split('/')[0];
   const isAddress = peer && (peer.includes(':') || /^\d+(\.\d+){3}$/.test(peer));
-  const canonical = (value: string) => {
-    try {
-      // URL canonicalizes IPv6 compression; zones identify the local interface only.
-      const host = value.replace(/^\[|\]$/g, '').split('%')[0]!;
-      return new URL(`http://${host.includes(':') ? `[${host}]` : host}`).hostname;
-    } catch {
-      return value.toLowerCase().replace(/\.$/, '');
-    }
-  };
   const stillMatches =
     exact &&
     peer &&
     (rule.app === null || rule.app.key === event.app.key) &&
     (rule.port === null || rule.port === event.port) &&
     (isAddress
-      ? canonical(peer) === canonical(event.remoteAddress)
-      : event.remoteHost !== null && canonical(peer) === canonical(event.remoteHost));
-  return narrow ? { remote: stillMatches ? remote : destination(event), port: event.port } : null;
+      ? canonicalHost(peer) === canonicalHost(event.remoteAddress)
+      : event.remoteHost !== null && canonicalHost(peer) === canonicalHost(event.remoteHost));
+  const target = narrow ? { remote: stillMatches ? remote : destination(event), port: event.port } : null;
+  if (targetCache.size >= MAX_TARGET_CACHE) targetCache.clear();
+  targetCache.set(event.id, {
+    ruleId: event.ruleId,
+    appKey: event.app.key,
+    rule,
+    remoteAddress: event.remoteAddress,
+    remoteHost: event.remoteHost,
+    port: event.port,
+    blocklistId: event.blocklistId,
+    target
+  });
+  return target;
 }
 // A rule for the whole app settles all of its rows; one for a destination only the rows going there.
 const keyOf = (event: FirewallEvent, target: ReturnType<typeof targetOf>) =>
@@ -228,6 +278,25 @@ async function clear() {
         <li
           v-for="{ event, target, key } in rows"
           :key="event.id"
+          v-memo="[
+            event.at,
+            event.count,
+            event.action,
+            event.reason,
+            event.ruleId,
+            event.app.name,
+            event.app.iconPath,
+            event.remoteHost,
+            event.remoteAddress,
+            event.port,
+            event.protocol,
+            target?.remote ?? null,
+            target?.port ?? null,
+            ruled.get(key),
+            saving.has(event.id),
+            appLocale
+          ]"
+          style="content-visibility: auto; contain-intrinsic-size: auto 44px"
           class="flex items-center gap-12px border-t border-t-solid border-line-subtle px-14px py-9px first:border-t-0"
           :data-event="event.id"
         >

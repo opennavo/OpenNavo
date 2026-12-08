@@ -440,13 +440,7 @@ impl Engine {
     }
     pub(crate) fn audit(&self, task: &str, line: &str) -> Result<(), AppError> {
         use std::io::Write;
-        if let Some(path) = self
-            .database
-            .tasks()?
-            .into_iter()
-            .find(|t| t.id == task)
-            .and_then(|t| t.log_path)
-        {
+        if let Some(path) = self.database.task(task)?.and_then(|t| t.log_path) {
             let mut options = fs::OpenOptions::new();
             options.append(true).create(true);
             #[cfg(unix)]
@@ -474,7 +468,7 @@ impl Engine {
         }))
     }
     fn refresh_outcome(&self, task: &str) -> Result<(), AppError> {
-        if let Some(mut record) = self.database.tasks()?.into_iter().find(|t| t.id == task) {
+        if let Some(mut record) = self.database.task(task)? {
             if let Some(outcome) = &mut record.outcome {
                 outcome.restorable = entries(&self.database, task)?.iter().any(|e| {
                     e.state == "trash" && e.trash.as_ref().is_some_and(|p| e.snapshot.matches(p))

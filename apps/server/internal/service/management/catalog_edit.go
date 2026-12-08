@@ -22,7 +22,7 @@ func (s *Service) executeCatalogEdit(ctx context.Context, name string, in Input)
 	}
 	// evidenceIds stays null so keys recorded before the write-layer rename still replay.
 	payload := map[string]any{"id": in.ID, "key": in.Key, "locale": in.Locale, "version": in.Version, "screenshotId": in.ScreenshotID, "requestId": in.RequestID, "jobType": in.JobType, "body": in.Body, "expectedRevision": e.ExpectedRevision, "expectedRevisionSet": e.ExpectedRevisionSet, "evidenceIds": nil}
-	result, err := agentgate.Control(ctx, s.Store.DB, writeOwner(ctx), name, e.IdempotencyKey, payload, op.DryRun, func(tx *gorm.DB) (any, error) {
+	result, err := agentgate.Control(ctx, s.Store, writeOwner(ctx), name, e.IdempotencyKey, payload, op.DryRun, func(tx *gorm.DB) (any, error) {
 		// Fetch before catalogEdit takes the global catalog lock. Keeping this
 		// inside Control still lets identical retries replay without network I/O.
 		if name == "AddTapPackage" {

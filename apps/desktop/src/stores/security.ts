@@ -55,7 +55,7 @@ export const useSecurityStore = defineStore('security', () => {
   const events = shallowRef<ProtectionEvent[]>([]);
   /** The scan on screen: the running one, or the last finished one until another starts. */
   const scan = shallowRef<AvScanResult | null>(null);
-  const progress = ref<AvProgress | null>(null);
+  const progress = shallowRef<AvProgress | null>(null);
   /** IDs of startup items or findings with an action in flight, so their buttons stay disabled. */
   const busy = ref(new Set<string>());
   /** Startup items Rust just reported as new (startup:added), for the in-app notice. */

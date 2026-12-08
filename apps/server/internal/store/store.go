@@ -63,5 +63,10 @@ func (s *Store) Close() error {
 	return errors.Join(sqlDB.Close(), s.Redis.Close())
 }
 func (s *Store) WithTx(ctx context.Context, fn func(*gorm.DB) error) error {
-	return s.DB.WithContext(ctx).Transaction(fn)
+	txCtx, finish := WithOutboxPending(ctx, s.DB)
+	err := s.DB.WithContext(txCtx).Transaction(func(tx *gorm.DB) error {
+		return fn(tx.WithContext(txCtx))
+	})
+	finish(err == nil, func() { s.NotifyOutbox(ctx) })
+	return err
 }

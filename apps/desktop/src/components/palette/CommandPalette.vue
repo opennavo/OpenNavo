@@ -88,106 +88,121 @@ type Payload =
   | { type: 'search'; q: string }
   | { type: 'route'; to: string };
 
-const payloads = new Map<string, Payload>();
-
-function packageItem(hit: LocalSearchHit): OnCommandItem {
-  const { item } = hit;
-  const installed = library.find(item.kind, item.token);
-  const outdated = updates.find(item.kind, item.token);
-  const description = installed
-    ? t('palette.installedVersion', { version: formatVersion(installed.installedVersion) })
-    : pick(item.summary, '', item.sourceLocale);
-  const current = stateOf(item.kind, item.token, item.disabled);
-  const key = `package:${item.kind}/${item.token}`;
-  payloads.set(key, {
-    type: 'package',
-    kind: item.kind,
-    token: item.token,
-    tap: item.tap ?? null,
-    brewToken: item.brewToken ?? null
-  });
-  return {
-    key,
-    label: pick(item.displayName, item.name, item.sourceLocale),
-    description,
-    app: {
-      kind: item.kind,
-      token: item.token,
-      name: pick(item.displayName, item.name, item.sourceLocale),
-      src: item.iconUrl,
-      accent: item.accentColor
-    },
-    badge: outdated && !outdated.pinned ? t('palette.updatable') : undefined,
-    badgeTone: 'accent',
-    // Without Homebrew, Command-Enter opens Welcome; use the button's label for the notice.
-    hint:
-      current.state === 'get'
-        ? `⌘↵ ${current.label ?? t('palette.install')}`
-        : current.state === 'download'
-          ? `⌘↵ ${t('package.link.download')}`
-          : `↵ ${t('palette.open')}`
-  };
+interface GroupBundle {
+  items: OnCommandItem[];
+  payloads: [string, Payload][];
 }
 
-const groups = computed<OnCommandGroup[]>(() => {
-  payloads.clear();
-  const q = query.value.trim();
-  if (!q) {
-    const pages = [
-      'discover',
-      'categories',
-      'rankings',
-      'recent',
-      'installed',
-      'updates',
-      'security',
-      'settings'
-    ] as const;
-    return [
-      {
-        key: 'navigation',
-        label: t('palette.navigation'),
-        items: pages.map(page => {
-          const key = `route:${page}`;
-          payloads.set(key, { type: 'route', to: `/${page}` });
-          return { key, label: t('palette.goTo', { page: t(`nav.${page}`) }), icon: 'arrow-right' };
-        })
-      }
-    ];
+const NAV_PAGES = [
+  'discover',
+  'categories',
+  'rankings',
+  'recent',
+  'installed',
+  'updates',
+  'security',
+  'settings'
+] as const;
+
+const trimmedQuery = computed(() => query.value.trim());
+
+const navBundle = computed<GroupBundle>(() => {
+  const items: OnCommandItem[] = [];
+  const payloads: [string, Payload][] = [];
+  for (const page of NAV_PAGES) {
+    const key = `route:${page}`;
+    payloads.push([key, { type: 'route', to: `/${page}` }]);
+    items.push({ key, label: t('palette.goTo', { page: t(`nav.${page}`) }), icon: 'arrow-right' });
   }
-  const apps = hits.value.map(packageItem);
-  // The first row of the first group is what Enter does: all the results for what was typed. It does not wait for hits.
-  const searchKey = `search:${q}`;
-  payloads.set(searchKey, { type: 'search', q });
-  const actions: OnCommandItem[] = [{ key: searchKey, label: t('palette.viewAll', { q }), icon: 'search' }];
+  return { items, payloads };
+});
+
+const bestMatchActionsBundle = computed<GroupBundle>(() => {
   const first = hits.value[0]?.item;
-  if (first) {
-    const name = pick(first.displayName, first.name, first.sourceLocale);
-    const outdated = updates.find(first.kind, first.token);
-    const installed = library.find(first.kind, first.token);
-    if (outdated && !outdated.pinned) {
-      const key = `update:${first.kind}/${first.token}`;
-      payloads.set(key, { type: 'update', kind: first.kind, token: first.token });
-      actions.push({
-        key,
-        label: t('palette.update', { name }),
-        description: formatVersionChange(outdated.installedVersion, outdated.currentVersion),
-        icon: 'circle-arrow-down',
-        iconTone: 'accent'
-      });
-    }
-    const app = installed?.appPaths[0]?.split('/').pop();
-    if (first.kind === 'cask' && app) {
-      const key = `reveal:${first.kind}/${first.token}`;
-      payloads.set(key, { type: 'reveal', kind: first.kind, token: first.token });
-      actions.push({ key, label: t('palette.reveal', { name: app }), icon: 'folder' });
-    }
+  if (!first) return { items: [], payloads: [] };
+  const items: OnCommandItem[] = [];
+  const payloads: [string, Payload][] = [];
+  const name = pick(first.displayName, first.name, first.sourceLocale);
+  const outdated = updates.find(first.kind, first.token);
+  const installed = library.find(first.kind, first.token);
+  if (outdated && !outdated.pinned) {
+    const key = `update:${first.kind}/${first.token}`;
+    payloads.push([key, { type: 'update', kind: first.kind, token: first.token }]);
+    items.push({
+      key,
+      label: t('palette.update', { name }),
+      description: formatVersionChange(outdated.installedVersion, outdated.currentVersion),
+      icon: 'circle-arrow-down',
+      iconTone: 'accent'
+    });
   }
-  const store = (masSearch.results.value ?? []).slice(0, 3).map(app => {
+  const app = installed?.appPaths[0]?.split('/').pop();
+  if (first.kind === 'cask' && app) {
+    const key = `reveal:${first.kind}/${first.token}`;
+    payloads.push([key, { type: 'reveal', kind: first.kind, token: first.token }]);
+    items.push({ key, label: t('palette.reveal', { name: app }), icon: 'folder' });
+  }
+  return { items, payloads };
+});
+
+const appEntriesBundle = computed<GroupBundle>(() => {
+  const items: OnCommandItem[] = [];
+  const payloads: [string, Payload][] = [];
+  for (const hit of hits.value) {
+    const { item } = hit;
+    const installed = library.find(item.kind, item.token);
+    const outdated = updates.find(item.kind, item.token);
+    const name = pick(item.displayName, item.name, item.sourceLocale);
+    const description = installed
+      ? t('palette.installedVersion', { version: formatVersion(installed.installedVersion) })
+      : pick(item.summary, '', item.sourceLocale);
+    const current = stateOf(item.kind, item.token, item.disabled);
+    const key = `package:${item.kind}/${item.token}`;
+    payloads.push([
+      key,
+      {
+        type: 'package',
+        kind: item.kind,
+        token: item.token,
+        tap: item.tap ?? null,
+        brewToken: item.brewToken ?? null
+      }
+    ]);
+    items.push({
+      key,
+      label: name,
+      description,
+      app: {
+        kind: item.kind,
+        token: item.token,
+        name,
+        src: item.iconUrl,
+        accent: item.accentColor
+      },
+      badge: outdated && !outdated.pinned ? t('palette.updatable') : undefined,
+      badgeTone: 'accent',
+      // Without Homebrew, Command-Enter opens Welcome; use the button's label for the notice.
+      hint:
+        current.state === 'get'
+          ? `⌘↵ ${current.label ?? t('palette.install')}`
+          : current.state === 'download'
+            ? `⌘↵ ${t('package.link.download')}`
+            : `↵ ${t('palette.open')}`
+    });
+  }
+  return { items, payloads };
+});
+
+const storeEntriesBundle = computed<GroupBundle>(() => {
+  const list = masSearch.results.value;
+  if (!list?.length) return { items: [], payloads: [] };
+  const items: OnCommandItem[] = [];
+  const payloads: [string, Payload][] = [];
+  for (const app of list.slice(0, 3)) {
     const key = `mas:${app.adamId}`;
-    payloads.set(key, { type: 'mas', adamId: app.adamId });
+    payloads.push([key, { type: 'mas', adamId: app.adamId }]);
     const installed = mas.installedFor(app.adamId);
-    return {
+    items.push({
       key,
       label: app.name,
       description: installed
@@ -197,17 +212,49 @@ const groups = computed<OnCommandGroup[]>(() => {
       badge: t('appStore.badge'),
       badgeTone: 'info' as const,
       hint: `↵ ${t('palette.open')}`
-    };
-  });
+    });
+  }
+  return { items, payloads };
+});
+
+const groups = computed<OnCommandGroup[]>(() => {
+  const q = trimmedQuery.value;
+  if (!q) {
+    return [
+      {
+        key: 'navigation',
+        label: t('palette.navigation'),
+        items: navBundle.value.items
+      }
+    ];
+  }
+  // The first row of the first group is what Enter does: all the results for what was typed. It does not wait for hits.
+  const searchKey = `search:${q}`;
+  const actions: OnCommandItem[] = [
+    { key: searchKey, label: t('palette.viewAll', { q }), icon: 'search' },
+    ...bestMatchActionsBundle.value.items
+  ];
+  const store = storeEntriesBundle.value.items;
   return [
     { key: 'actions', label: t('palette.actions'), items: actions },
-    { key: 'apps', label: t('palette.apps'), items: apps },
+    { key: 'apps', label: t('palette.apps'), items: appEntriesBundle.value.items },
     ...(store.length ? [{ key: 'appstore', label: t('appStore.title'), items: store }] : [])
   ];
 });
 
+const payloadByKey = computed(() => {
+  const q = trimmedQuery.value;
+  if (!q) return new Map<string, Payload>(navBundle.value.payloads);
+  const map = new Map<string, Payload>();
+  map.set(`search:${q}`, { type: 'search', q });
+  for (const [k, v] of bestMatchActionsBundle.value.payloads) map.set(k, v);
+  for (const [k, v] of appEntriesBundle.value.payloads) map.set(k, v);
+  for (const [k, v] of storeEntriesBundle.value.payloads) map.set(k, v);
+  return map;
+});
+
 async function select(item: OnCommandItem, options: { meta: boolean }) {
-  const payload = payloads.get(item.key);
+  const payload = payloadByKey.value.get(item.key);
   if (!payload) return;
   open.value = false;
   switch (payload.type) {
@@ -237,7 +284,7 @@ async function select(item: OnCommandItem, options: { meta: boolean }) {
 }
 
 async function copy(item: OnCommandItem) {
-  const payload = payloads.get(item.key);
+  const payload = payloadByKey.value.get(item.key);
   // Link apps have no brew command (store/security plan §4); their row copies nothing.
   if (!payload || payload.type !== 'package' || payload.kind === 'link') return;
   const command = catalogInstallCommand(payload.kind, payload.token, payload);

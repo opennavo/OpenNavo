@@ -42,12 +42,10 @@ pub fn actual_version(path: &Path) -> Option<String> {
 pub fn cached_size(database: &Database, path: &Path) -> Result<Option<u64>, AppError> {
     let time = mtime(path)?;
     database.with(|c| {
-        let result: Option<i64> = c
-            .query_row(
-                "SELECT bytes FROM size_cache WHERE path=?1 AND mtime=?2",
-                params![path.to_string_lossy(), time],
-                |r| r.get(0),
-            )
+        let mut stmt =
+            c.prepare_cached("SELECT bytes FROM size_cache WHERE path=?1 AND mtime=?2")?;
+        let result: Option<i64> = stmt
+            .query_row(params![path.to_string_lossy(), time], |r| r.get(0))
             .optional()?;
         Ok(result.and_then(|v| v.try_into().ok()))
     })
@@ -56,7 +54,10 @@ pub fn directory_size(path: &Path) -> Result<u64, AppError> {
     let mut stack = vec![path.to_owned()];
     let mut bytes = 0u64;
     let mut count = 0u32;
-    let mut directories = HashSet::new();
+    #[cfg(unix)]
+    let mut directories = HashSet::<(u64, u64)>::new();
+    #[cfg(not(unix))]
+    let mut directories = HashSet::<PathBuf>::new();
     while let Some(path) = stack.pop() {
         let meta = std::fs::symlink_metadata(&path)?;
         count += 1;
@@ -69,6 +70,14 @@ pub fn directory_size(path: &Path) -> Result<u64, AppError> {
         if meta.is_file() {
             bytes = bytes.saturating_add(meta.len());
         } else if meta.is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !directories.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+            }
+            #[cfg(not(unix))]
             if !directories.insert(path.clone()) {
                 continue;
             }
@@ -87,19 +96,23 @@ pub fn size(database: &Database, path: &Path) -> Result<u64, AppError> {
     let bytes = directory_size(path)?;
     if mtime(path)? == before {
         let integer = i64::try_from(bytes).map_err(|_| failure("size_range"))?;
-        database.with(|c|{c.execute("INSERT INTO size_cache(path,mtime,bytes) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime,bytes=excluded.bytes",params![path.to_string_lossy(),before,integer])?;Ok(())})?;
+        database.with(|c| {
+            let mut stmt = c.prepare_cached(
+                "INSERT INTO size_cache(path,mtime,bytes) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime,bytes=excluded.bytes",
+            )?;
+            stmt.execute(params![path.to_string_lossy(), before, integer])?;
+            Ok(())
+        })?;
     }
     Ok(bytes)
 }
 pub fn cached_icon(database: &Database, path: &Path) -> Result<Option<String>, AppError> {
     let time = icon_mtime(path)?;
     database.with(|c| {
-        let cached: Option<String> = c
-            .query_row(
-                "SELECT png_path FROM icon_cache WHERE app_path=?1 AND mtime=?2",
-                params![path.to_string_lossy(), time],
-                |r| r.get(0),
-            )
+        let mut stmt =
+            c.prepare_cached("SELECT png_path FROM icon_cache WHERE app_path=?1 AND mtime=?2")?;
+        let cached: Option<String> = stmt
+            .query_row(params![path.to_string_lossy(), time], |r| r.get(0))
             .optional()?;
         Ok(cached.filter(|p| p.ends_with("-normalized-v1.png") && Path::new(p).is_file()))
     })
@@ -170,6 +183,29 @@ fn workspace_icon(path: &Path) -> Result<image::DynamicImage, AppError> {
         let _restore = Restore;
         NSGraphicsContext::setCurrentContext(Some(&context));
         image.drawInRect_fromRect_operation_fraction(rect, rect, NSCompositingOperation::Copy, 1.0);
+        let raw_ptr = bitmap.bitmapData();
+        if !raw_ptr.is_null() && bitmap.bytesPerRow() == 2048 {
+            let len = 512 * 2048;
+            let mut buf = unsafe { std::slice::from_raw_parts(raw_ptr, len) }.to_vec();
+            // AppKit NSBitmapImageRep uses premultiplied alpha by default; un-premultiply into straight RGBA.
+            for px in buf.chunks_exact_mut(4) {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let a32 = u32::from(a);
+                    let half = a32 / 2;
+                    px[0] = ((u32::from(px[0]) * 255 + half) / a32).min(255) as u8;
+                    px[1] = ((u32::from(px[1]) * 255 + half) / a32).min(255) as u8;
+                    px[2] = ((u32::from(px[2]) * 255 + half) / a32).min(255) as u8;
+                }
+            }
+            if let Some(rgba) = image::RgbaImage::from_raw(512, 512, buf) {
+                return Ok(image::DynamicImage::ImageRgba8(rgba));
+            }
+        }
         let data = bitmap
             .TIFFRepresentation()
             .ok_or_else(|| failure("workspace_icon"))?;
@@ -201,10 +237,12 @@ pub fn icon(database: &Database, path: &Path, cache: &Path) -> Result<String, Ap
     let destination = cache.join(format!("{hash}-{time}-normalized-v1.png"));
     let temporary = cache.join(format!("icon_{}.tmp", uuid::Uuid::now_v7()));
     let result = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&temporary)?);
         decoded
-            .write_to(&mut file, image::ImageFormat::Png)
+            .write_to(&mut writer, image::ImageFormat::Png)
             .map_err(|e| failure("icon_png").with_detail(e.to_string()))?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
         std::fs::rename(&temporary, &destination)?;
         Ok::<_, AppError>(())
     })();
@@ -213,7 +251,13 @@ pub fn icon(database: &Database, path: &Path, cache: &Path) -> Result<String, Ap
     }
     result?;
     let png = destination.to_string_lossy().into_owned();
-    database.with(|c|{c.execute("INSERT INTO icon_cache(app_path,mtime,png_path) VALUES(?1,?2,?3) ON CONFLICT(app_path) DO UPDATE SET mtime=excluded.mtime,png_path=excluded.png_path",params![path.to_string_lossy(),time,png])?;Ok(())})?;
+    database.with(|c| {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO icon_cache(app_path,mtime,png_path) VALUES(?1,?2,?3) ON CONFLICT(app_path) DO UPDATE SET mtime=excluded.mtime,png_path=excluded.png_path",
+        )?;
+        stmt.execute(params![path.to_string_lossy(), time, png])?;
+        Ok(())
+    })?;
     Ok(png)
 }
 

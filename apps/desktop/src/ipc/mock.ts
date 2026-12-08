@@ -1227,6 +1227,22 @@ export function installMockIpc(
     system_open_privacy: () => null,
     app_quit: () => null,
     app_cancel_quit: () => null,
+    tray_open_in_main: async args => {
+      const route = String(args.route ?? '');
+      const targets = (args.targets as TaskTarget[] | null | undefined) ?? null;
+      if (!['/discover', '/updates', '/settings'].includes(route) || (targets !== null && route !== '/updates')) {
+        throw { code: 'E_INVALID_ARG', message: 'tray_open_in_main', detail: null };
+      }
+      await events.deeplinkReceived.emit({
+        url: `opennavo://${route.replace(/^\//, '')}`,
+        route,
+        action: null
+      });
+      if (targets !== null) {
+        await events.updatesRequested.emit(targets);
+      }
+      return null;
+    },
     permissions_get: () => permissions,
     permission_guide_open: args => {
       const pane = args.pane as PrivacyPane;

@@ -1,5 +1,41 @@
 use crate::{AppError, model::Locale};
+use std::{collections::HashMap, sync::OnceLock};
+
+fn locale_slot(locale: Locale) -> usize {
+    match locale {
+        Locale::ZhCn => 0,
+        Locale::EnUs => 1,
+        Locale::JaJp => 2,
+        Locale::EsEs => 3,
+        Locale::PtBr => 4,
+        Locale::RuRu => 5,
+        Locale::DeDe => 6,
+        Locale::FrFr => 7,
+        Locale::ItIt => 8,
+        Locale::ZhHant => 9,
+    }
+}
+
 pub fn text(locale: Locale, key: &str) -> Result<String, AppError> {
+    static PARSED: [OnceLock<HashMap<String, String>>; 10] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let slot = &PARSED[locale_slot(locale)];
+    if let Some(values) = slot.get() {
+        return values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| AppError::new("E_UNKNOWN", "native_translation"));
+    }
     let data = match locale {
         Locale::ZhCn => include_str!("../resources/locales/zh-CN.json"),
         Locale::EnUs => include_str!("../resources/locales/en-US.json"),
@@ -12,10 +48,10 @@ pub fn text(locale: Locale, key: &str) -> Result<String, AppError> {
         Locale::ItIt => include_str!("../resources/locales/it-IT.json"),
         Locale::ZhHant => include_str!("../resources/locales/zh-Hant.json"),
     };
-    let values: std::collections::HashMap<String, String> = serde_json::from_str(data)?;
-    values
-        .get(key)
-        .cloned()
+    let values: HashMap<String, String> = serde_json::from_str(data)?;
+    let _ = slot.set(values);
+    slot.get()
+        .and_then(|map| map.get(key).cloned())
         .ok_or_else(|| AppError::new("E_UNKNOWN", "native_translation"))
 }
 

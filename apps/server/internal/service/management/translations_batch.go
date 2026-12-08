@@ -196,7 +196,7 @@ func (s *Service) writeTranslationLocale(ctx context.Context, request translatio
 	if key == "" {
 		key = uuid.NewString()
 	}
-	return agentgate.Control(ctx, s.Store.DB, writeOwner(ctx), "WriteTranslations", key,
+	return agentgate.Control(ctx, s.Store, writeOwner(ctx), "WriteTranslations", key,
 		map[string]any{"ref": request.Ref, "model": request.Model, "translation": item}, domain.CurrentOperation(ctx).DryRun,
 		func(tx *gorm.DB) (any, error) {
 			local := *s

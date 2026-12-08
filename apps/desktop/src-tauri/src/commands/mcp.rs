@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::{
     AppError,
@@ -18,8 +18,11 @@ use crate::{
 /// Return the persisted master switch and live broker state.
 #[tauri::command]
 #[specta::specta]
-pub fn mcp_status(broker: State<'_, Arc<Broker>>) -> McpStatus {
-    broker.status()
+pub async fn mcp_status(app: tauri::AppHandle) -> McpStatus {
+    let broker = app.state::<Arc<Broker>>().inner().clone();
+    tokio::task::spawn_blocking(move || broker.status())
+        .await
+        .unwrap_or_else(|_| app.state::<Arc<Broker>>().status())
 }
 
 /// Turn the Local MCP broker on or off immediately and persist the choice.

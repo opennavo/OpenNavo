@@ -60,9 +60,14 @@ func (s *Store) pageStateInputs(ctx context.Context, id int64, locale string) (j
 	return json.RawMessage(row.Overview), json.RawMessage(row.Dependencies), err
 }
 
+// pageStateTxBatchSize bounds each RefreshPackagePageStates transaction so 100 dirty packages
+// do not hold a single 1,000-iteration transaction open across every site locale.
+const pageStateTxBatchSize = 15
+
 // RefreshPackagePageStates locks only dirty queue rows. New writes wait on that row and then
 // enqueue again, so a change concurrent with hashing is never acknowledged by an older snapshot.
 func (s *Store) RefreshPackagePageStates(ctx context.Context, limit int) (int, error) {
+	totalLimit := min(max(limit, 1), 100)
 	// Upgrade idle pages proactively, without inventing a content change date. Never overwrite a
 	// real dirty job: edits before or during the upgrade must retain their recorded timestamp.
 	// Match IndexRowByID before LIMIT: unrefreshable states would otherwise refill every batch.
@@ -71,7 +76,7 @@ func (s *Store) RefreshPackagePageStates(ctx context.Context, limit int) (int, e
  JOIN packages p ON p.id=ps.package_id
  WHERE ps.content_hash_version<>? AND p.kind IN ('cask','link') AND p.removed_at IS NULL
  ORDER BY ps.package_id LIMIT ?
- ON CONFLICT(package_id) DO NOTHING`, pageHashVersion, min(max(limit, 1), 100)).Error; err != nil {
+ ON CONFLICT(package_id) DO NOTHING`, pageHashVersion, totalLimit).Error; err != nil {
 		return 0, err
 	}
 	// Expired evidence changes public output without a write. Queue its owners and referring apps.
@@ -86,106 +91,117 @@ func (s *Store) RefreshPackagePageStates(ctx context.Context, limit int) (int, e
 		return 0, err
 	}
 	count := 0
-	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var dirty []struct {
-			PackageID int64
-			ChangedAt time.Time
+	for count < totalLimit {
+		if err := ctx.Err(); err != nil {
+			return count, err
 		}
-		if err := tx.Raw(`SELECT package_id,changed_at FROM package_page_dirty ORDER BY changed_at,package_id LIMIT ? FOR UPDATE SKIP LOCKED`, min(max(limit, 1), 100)).Scan(&dirty).Error; err != nil {
-			return err
-		}
-		st := &Store{DB: tx}
-		for _, job := range dirty {
-			row, found, err := st.IndexRowByID(ctx, job.PackageID)
-			if err != nil {
+		chunkLimit := min(pageStateTxBatchSize, totalLimit-count)
+		chunkCount := 0
+		picked := 0
+		err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var dirty []struct {
+				PackageID int64
+				ChangedAt time.Time
+			}
+			if err := tx.Raw(`SELECT package_id,changed_at FROM package_page_dirty ORDER BY changed_at,package_id LIMIT ? FOR UPDATE SKIP LOCKED`, chunkLimit).Scan(&dirty).Error; err != nil {
 				return err
 			}
-			if found {
-				compatibilities := map[string]*publicapi.VersionCompatibility{}
-				now := time.Now()
-				// Change evidence is read only for states hashed under another version, the only ones that use it.
-				var upgrading bool
-				if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM package_page_state WHERE package_id=? AND content_hash_version<>?)", row.ID, pageHashVersion).Scan(&upgrading).Error; err != nil {
+			picked = len(dirty)
+			if picked == 0 {
+				return nil
+			}
+			st := &Store{DB: tx}
+			for _, job := range dirty {
+				row, found, err := st.IndexRowByID(ctx, job.PackageID)
+				if err != nil {
 					return err
 				}
-				for _, locale := range seo.Locales {
-					overview, deps, err := st.pageStateInputs(ctx, row.ID, locale)
-					if err != nil {
+				if found {
+					compatibilities := map[string]*publicapi.VersionCompatibility{}
+					now := time.Now()
+					// Change evidence is read only for states hashed under another version, the only ones that use it.
+					var upgrading bool
+					if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM package_page_state WHERE package_id=? AND content_hash_version<>?)", row.ID, pageHashVersion).Scan(&upgrading).Error; err != nil {
 						return err
 					}
-					shots, err := st.PublicScreenshots(ctx, row.ID, locale)
-					if err != nil {
-						return err
-					}
-					entries, notes, err := st.timelineWithNotes(ctx, row.ID, locale)
-					if err != nil {
-						return err
-					}
-					for i := range entries {
-						version := entries[i].Version
-						compatibility, ok := compatibilities[version]
-						if !ok {
-							requirements, err := st.VersionRequirements(ctx, row.ID, version, now)
-							if err != nil {
-								return err
-							}
-							raw, err := json.Marshal(facts.SummarizeCompatibility(version, requirements, now))
-							if err != nil {
-								return err
-							}
-							compatibility = &publicapi.VersionCompatibility{}
-							if err := json.Unmarshal(raw, compatibility); err != nil {
-								return err
-							}
-							compatibilities[version] = compatibility
-						}
-						entries[i].Compatibility = compatibility
-					}
-					baseline := row.Lastmod(locale)
-					if baseline == nil {
-						value := row.FirstSeenAt
-						baseline = &value
-					}
-					shown, err := pageOverview(overview, now)
-					if err != nil {
-						return err
-					}
-					seoOverride, err := st.PackageSEOOverride(ctx, row.ID, locale)
-					if err != nil {
-						return err
-					}
-					var seoContent any
-					if seoOverride != nil {
-						seoContent = map[string]any{"title": seoOverride.Title, "description": seoOverride.Description}
-					}
-					changes := pageChanges{}
-					if upgrading {
-						if changes, err = st.pageChanges(ctx, row.ID, locale); err != nil {
-							return err
-						}
-					}
-					if seoOverride != nil {
-						changes.seo = seoOverride.UpdatedAt
-					}
-					save := func(kind string, page int, input any, facts *seo.NotesFacts, shows []publicapi.ReleaseEntry) error {
-						hash, err := pageContentHash(input, now)
+					for _, locale := range seo.Locales {
+						overview, deps, err := st.pageStateInputs(ctx, row.ID, locale)
 						if err != nil {
 							return err
 						}
-						var chars, entries *int
-						if facts != nil {
-							chars, entries = &facts.Chars, &facts.Entries
+						shots, err := st.PublicScreenshots(ctx, row.ID, locale)
+						if err != nil {
+							return err
 						}
-						// A newly created overview includes overrides saved before its first refresh.
-						// Other page kinds and languages keep their own content baseline.
-						initialModifiedAt := baseline
-						if kind == "overview" && seoOverride != nil && seoOverride.UpdatedAt.After(*baseline) {
-							initialModifiedAt = &seoOverride.UpdatedAt
+						entries, notes, err := st.timelineWithNotes(ctx, row.ID, locale)
+						if err != nil {
+							return err
 						}
-						// Hashes of different versions cannot be compared: keep the date unless the page shows a real
-						// change after it, and then take that change's time (never the dirty job's, which a sync or a
-						// migration can set for every app at once).
-						return tx.Exec(`INSERT INTO package_page_state(package_id,locale,page_kind,page_number,content_hash,content_hash_version,content_modified_at,notes_chars,notes_entries)
+						for i := range entries {
+							version := entries[i].Version
+							compatibility, ok := compatibilities[version]
+							if !ok {
+								requirements, err := st.VersionRequirements(ctx, row.ID, version, now)
+								if err != nil {
+									return err
+								}
+								raw, err := json.Marshal(facts.SummarizeCompatibility(version, requirements, now))
+								if err != nil {
+									return err
+								}
+								compatibility = &publicapi.VersionCompatibility{}
+								if err := json.Unmarshal(raw, compatibility); err != nil {
+									return err
+								}
+								compatibilities[version] = compatibility
+							}
+							entries[i].Compatibility = compatibility
+						}
+						baseline := row.Lastmod(locale)
+						if baseline == nil {
+							value := row.FirstSeenAt
+							baseline = &value
+						}
+						shown, err := pageOverview(overview, now)
+						if err != nil {
+							return err
+						}
+						seoOverride, err := st.PackageSEOOverride(ctx, row.ID, locale)
+						if err != nil {
+							return err
+						}
+						var seoContent any
+						if seoOverride != nil {
+							seoContent = map[string]any{"title": seoOverride.Title, "description": seoOverride.Description}
+						}
+						changes := pageChanges{}
+						if upgrading {
+							if changes, err = st.pageChanges(ctx, row.ID, locale); err != nil {
+								return err
+							}
+						}
+						if seoOverride != nil {
+							changes.seo = seoOverride.UpdatedAt
+						}
+						save := func(kind string, page int, input any, facts *seo.NotesFacts, shows []publicapi.ReleaseEntry) error {
+							hash, err := pageContentHash(input, now)
+							if err != nil {
+								return err
+							}
+							var chars, entries *int
+							if facts != nil {
+								chars, entries = &facts.Chars, &facts.Entries
+							}
+							// A newly created overview includes overrides saved before its first refresh.
+							// Other page kinds and languages keep their own content baseline.
+							initialModifiedAt := baseline
+							if kind == "overview" && seoOverride != nil && seoOverride.UpdatedAt.After(*baseline) {
+								initialModifiedAt = &seoOverride.UpdatedAt
+							}
+							// Hashes of different versions cannot be compared: keep the date unless the page shows a real
+							// change after it, and then take that change's time (never the dirty job's, which a sync or a
+							// migration can set for every app at once).
+							return tx.Exec(`INSERT INTO package_page_state(package_id,locale,page_kind,page_number,content_hash,content_hash_version,content_modified_at,notes_chars,notes_entries)
        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(package_id,locale,page_kind,page_number) DO UPDATE SET
        content_hash=EXCLUDED.content_hash,content_hash_version=EXCLUDED.content_hash_version,content_checked_at=now(),
        notes_chars=EXCLUDED.notes_chars,notes_entries=EXCLUDED.notes_entries,
@@ -194,44 +210,52 @@ func (s *Store) RefreshPackagePageStates(ctx context.Context, limit int) (int, e
        WHEN package_page_state.content_hash<>EXCLUDED.content_hash
        THEN GREATEST(package_page_state.content_modified_at+interval '1 microsecond',?)
        ELSE package_page_state.content_modified_at END`, row.ID, locale, kind, page, hash, pageHashVersion, initialModifiedAt, chars, entries, changes.at(kind, shows), job.ChangedAt).Error
-					}
-					latest := entries[:min(1, len(entries))]
-					if err := save("overview", 1, []any{shown, shots, latest, seoContent}, nil, latest); err != nil {
-						return err
-					}
-					if err := save("details", 1, shown, nil, nil); err != nil {
-						return err
-					}
-					if err := save("dependencies", 1, deps, nil, nil); err != nil {
-						return err
-					}
-					pages := len(notes)
-					for page := 1; page <= pages; page++ {
-						start := min(len(entries), (page-1)*seo.VersionsPageSize)
-						shows := entries[start:min(len(entries), start+seo.VersionsPageSize)]
-						if err := save("versions", page, shows, &notes[page-1], shows); err != nil {
+						}
+						latest := entries[:min(1, len(entries))]
+						if err := save("overview", 1, []any{shown, shots, latest, seoContent}, nil, latest); err != nil {
 							return err
 						}
-					}
-					var previousPages int
-					if err := tx.Raw("SELECT COALESCE(max(page_number),0) FROM package_page_state WHERE package_id=? AND locale=? AND page_kind='versions'", row.ID, locale).Scan(&previousPages).Error; err != nil {
-						return err
-					}
-					for page := pages + 1; page <= previousPages; page++ {
-						if err := save("versions", page, []any{}, &seo.NotesFacts{}, nil); err != nil {
+						if err := save("details", 1, shown, nil, nil); err != nil {
 							return err
+						}
+						if err := save("dependencies", 1, deps, nil, nil); err != nil {
+							return err
+						}
+						pages := len(notes)
+						for page := 1; page <= pages; page++ {
+							start := min(len(entries), (page-1)*seo.VersionsPageSize)
+							shows := entries[start:min(len(entries), start+seo.VersionsPageSize)]
+							if err := save("versions", page, shows, &notes[page-1], shows); err != nil {
+								return err
+							}
+						}
+						var previousPages int
+						if err := tx.Raw("SELECT COALESCE(max(page_number),0) FROM package_page_state WHERE package_id=? AND locale=? AND page_kind='versions'", row.ID, locale).Scan(&previousPages).Error; err != nil {
+							return err
+						}
+						for page := pages + 1; page <= previousPages; page++ {
+							if err := save("versions", page, []any{}, &seo.NotesFacts{}, nil); err != nil {
+								return err
+							}
 						}
 					}
 				}
+				if err := tx.Exec("DELETE FROM package_page_dirty WHERE package_id=?", job.PackageID).Error; err != nil {
+					return err
+				}
+				chunkCount++
 			}
-			if err := tx.Exec("DELETE FROM package_page_dirty WHERE package_id=?", job.PackageID).Error; err != nil {
-				return err
-			}
-			count++
+			return nil
+		})
+		if err != nil {
+			return count, err
 		}
-		return nil
-	})
-	return count, err
+		count += chunkCount
+		if picked < chunkLimit {
+			break
+		}
+	}
+	return count, nil
 }
 
 func (s *Store) PageStates(ctx context.Context, ids []int64) ([]PageState, error) {

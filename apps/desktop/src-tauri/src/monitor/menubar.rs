@@ -709,10 +709,13 @@ mod mac {
 }
 #[cfg(target_os = "macos")]
 pub use mac::{contains_point, render as render_template};
-pub fn refresh(app: &tauri::AppHandle, p: Publication) {
+pub fn refresh(app: &tauri::AppHandle, mut p: Publication) {
     if !p.menu_due {
         return;
     }
+    // Drop heavy process lists on the worker thread so AppKit's main thread never frees thousands of Strings.
+    p.sample.processes = None;
+    p.sample.process_groups = None;
     #[cfg(target_os = "macos")]
     {
         let app_handle = app.clone();

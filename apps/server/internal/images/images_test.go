@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -67,4 +68,19 @@ func TestNormalizedPNGStillEnforcesLimits(t *testing.T) {
 	require.NoError(t, jpeg.Encode(&jpegData, image.NewNRGBA(image.Rect(0, 0, 128, 128)), nil))
 	_, _, err = ProcessNormalizedPNG(jpegData.Bytes(), "screenshot")
 	require.EqualError(t, err, "unsupported image")
+}
+
+func TestProcessConcurrencyCapIsBounded(t *testing.T) {
+	require.Equal(t, 2, cap(processLimit))
+	sample := picture(t, 128, 128, color.NRGBA{R: 100, G: 150, B: 200, A: 255})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			out, _, err := Process(sample, "icon")
+			require.NoError(t, err)
+			require.NotEmpty(t, out)
+		})
+	}
+	wg.Wait()
+	require.Empty(t, processLimit)
 }

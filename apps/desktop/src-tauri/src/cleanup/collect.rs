@@ -2206,7 +2206,7 @@ impl Engine {
         }
         self.save_summary(&entry.report)?;
         let report = entry.report.clone();
-        reports.insert(report.report_id.clone(), entry);
+        reports.insert(report.report_id.clone(), Arc::new(entry));
         Ok(report)
     }
     /// Docker's reclaimable space as Docker itself reports it. Nothing is listed when Docker is not installed or the

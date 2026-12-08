@@ -80,17 +80,41 @@ const selected = ref<string[]>([]);
 const sheetId = ref<string | null>(null);
 
 const format = (bytes: number) => formatBytes(bytes, { locale: appLocale.value });
-const nameOf = (app: LocalApp) => localApp(app).name;
+const identityById = computed(() => {
+  const map = new Map<string, ReturnType<typeof localApp>>();
+  for (const app of localApps.items) {
+    map.set(app.id, localApp(app));
+  }
+  return map;
+});
+const identityOf = (app: LocalApp) => identityById.value.get(app.id) ?? localApp(app);
+const nameOf = (app: LocalApp) => identityOf(app).name;
 // Same measure as the size column: app, data and caches once known.
 const totalBytes = computed(() => localApps.items.reduce((total, app) => total + localApps.spaceOf(app), 0));
 
-const sources = computed<OnSegmentedOption<typeof filters.source>[]>(() =>
-  (['all', 'homebrew', 'app_store', 'other', 'electron'] as const).map(value => ({
+const sourceCounts = computed(() => {
+  const list = localApps.items;
+  let homebrew = 0;
+  let app_store = 0;
+  let other = 0;
+  let electron = 0;
+  for (const app of list) {
+    if (app.source === 'homebrew') homebrew += 1;
+    else if (app.source === 'app_store') app_store += 1;
+    else if (app.source === 'direct' || app.source === 'pkg') other += 1;
+    if (app.runtime === 'electron') electron += 1;
+  }
+  return { all: list.length, homebrew, app_store, other, electron };
+});
+
+const sources = computed<OnSegmentedOption<typeof filters.source>[]>(() => {
+  const counts = sourceCounts.value;
+  return (['all', 'homebrew', 'app_store', 'other', 'electron'] as const).map(value => ({
     value,
     label: t(`library.sources.${value}`),
-    count: localApps.items.filter(app => matchesSource(app, value)).length
-  }))
-);
+    count: counts[value]
+  }));
+});
 const unusedCount = computed(() => localApps.items.filter(app => isUnused(app)).length);
 
 interface Status {
@@ -158,18 +182,34 @@ function statusOf(app: LocalApp): Status | null {
   return null;
 }
 
+const statusById = computed(() => {
+  const map = new Map<string, Status | null>();
+  for (const app of localApps.items) {
+    map.set(app.id, statusOf(app));
+  }
+  return map;
+});
+const rowStatus = (app: LocalApp) => statusById.value.get(app.id) ?? null;
+
+const nameCollator = computed(() => new Intl.Collator(appLocale.value));
+const relativeFormatter = computed(() => new Intl.RelativeTimeFormat(appLocale.value, { numeric: 'auto' }));
+
 const sorted = computed(() => {
   const q = filters.query.trim().toLowerCase();
+  const namesMap = identityById.value;
   const list = localApps.items.filter(
     app =>
       matchesSource(app, filters.source) &&
       (!filters.unusedOnly || isUnused(app)) &&
-      (!q || [nameOf(app), app.name, app.bundleId, app.cask].some(value => value?.toLowerCase().includes(q)))
+      (!q ||
+        [namesMap.get(app.id)?.name ?? app.name, app.name, app.bundleId, app.cask].some(value =>
+          value?.toLowerCase().includes(q)
+        ))
   );
   const direction = sort.value.order === 'asc' ? 1 : -1;
-  const collator = new Intl.Collator(appLocale.value);
+  const collator = nameCollator.value;
   const compare: Record<string, (a: LocalApp, b: LocalApp) => number> = {
-    name: (a, b) => collator.compare(nameOf(a), nameOf(b)),
+    name: (a, b) => collator.compare(namesMap.get(a.id)?.name ?? a.name, namesMap.get(b.id)?.name ?? b.name),
     size: (a, b) => (localApps.occupiedBytes(a.id) ?? -1) - (localApps.occupiedBytes(b.id) ?? -1),
     // Unknown last-used times sort as the oldest, so "longest unused first" stays useful.
     lastUsed: (a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0)
@@ -267,18 +307,19 @@ const DAY = 86_400_000;
 function lastUsed(app: LocalApp) {
   if (app.lastUsedAt === null) return '—';
   const days = Math.max(0, Math.floor((Date.now() - app.lastUsedAt) / DAY));
-  const relative = new Intl.RelativeTimeFormat(appLocale.value, {
-    numeric: 'auto'
-  });
+  const relative = relativeFormatter.value;
   if (days < 7) return relative.format(-days, 'day');
   if (days < 30) return relative.format(-Math.floor(days / 7), 'week');
   if (days < 365) return relative.format(-Math.floor(days / 30), 'month');
   return relative.format(-Math.floor(days / 365), 'year');
 }
 
-const chosen = computed(() =>
-  localApps.items.filter(app => selected.value.includes(app.id) && app.removable && !taskFor(app))
-);
+const selectedSet = computed(() => new Set(selected.value));
+const chosen = computed(() => {
+  const sel = selectedSet.value;
+  if (!sel.size) return [];
+  return localApps.items.filter(app => sel.has(app.id) && app.removable && !taskFor(app));
+});
 const chosenBytes = computed(() => chosen.value.reduce((total, app) => total + (app.sizeBytes ?? 0), 0));
 
 async function uninstallSelected() {
@@ -488,7 +529,7 @@ async function refreshInstalled() {
         >
           <template #cell-name="{ row }">
             <span class="flex min-w-0 items-center gap-10px">
-              <OnAppIcon v-bind="localApp(row).icon" :size="32" />
+              <OnAppIcon v-bind="identityOf(row).icon" :size="32" />
               <span class="min-w-0">
                 <button
                   type="button"
@@ -569,12 +610,12 @@ async function refreshInstalled() {
             <!-- Long labels in some languages clip inside the cell instead of covering the menu column. -->
             <span class="block overflow-hidden">
               <OnChip
-                v-if="statusOf(row)"
-                :tone="statusOf(row)!.tone"
-                :icon="statusOf(row)!.icon"
-                :dot="!statusOf(row)!.icon && statusOf(row)!.tone !== 'info'"
-                :title="statusOf(row)!.title ?? statusOf(row)!.label"
-                >{{ statusOf(row)!.label }}</OnChip
+                v-if="rowStatus(row)"
+                :tone="rowStatus(row)!.tone"
+                :icon="rowStatus(row)!.icon"
+                :dot="!rowStatus(row)!.icon && rowStatus(row)!.tone !== 'info'"
+                :title="rowStatus(row)!.title ?? rowStatus(row)!.label"
+                >{{ rowStatus(row)!.label }}</OnChip
               >
               <span v-else class="text-ink-disabled">—</span>
             </span>
@@ -582,7 +623,8 @@ async function refreshInstalled() {
           <template #cell-actions="{ row }">
             <span @click.stop>
               <OnMenu
-                :items="menu.itemsFor(row)"
+                :items="[]"
+                :get-items="() => menu.itemsFor(row)"
                 :label="t('package.actions.label')"
                 variant="ghost"
                 size="sm"
@@ -606,7 +648,7 @@ async function refreshInstalled() {
 
         <div v-if="chosen.length" class="sticky bottom-12px z-sticky mt-14px">
           <div
-            class="flex items-center gap-12px rounded-big border border-solid border-line-default bg-component-toast-bg px-12px py-10px shadow-toast backdrop-blur-[20px]"
+            class="flex items-center gap-12px rounded-big border border-solid border-line-default bg-component-toast-bg px-12px py-10px shadow-toast backdrop-blur-8px"
             role="region"
             :aria-label="t('library.batch.selected', { count: chosen.length }, { plural: chosen.length })"
           >

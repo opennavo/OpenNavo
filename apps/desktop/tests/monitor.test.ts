@@ -8,6 +8,8 @@ import MenuBarCombinedWidget from '@/components/monitor/MenuBarCombinedWidget.vu
 import FanControl from '@/components/monitor/FanControl.vue';
 import MonitorNotifier from '@/components/monitor/MonitorNotifier.vue';
 import MonitorPerformanceTab from '@/components/monitor/MonitorPerformanceTab.vue';
+import MonitorCanvasChart from '@/components/monitor/MonitorCanvasChart.vue';
+import { resolveCssColor } from '@/components/monitor/monitorTheme';
 import MonitorSpark from '@/components/monitor/MonitorSpark.vue';
 import { useMonitorNames } from '@/components/monitor/meta';
 import { useHelperApproval } from '@/components/monitor/useHelperApproval';
@@ -1956,5 +1958,38 @@ describe('Argus monitor workspace', () => {
     // Switching back to Detail mode restores the single-module view.
     await click(find(wrapper.element, '[role="radio"]', '详情'));
     await vi.waitFor(() => expect(wrapper.find('[data-testid="monitor-popover-overview"]').exists()).toBe(false));
+  });
+
+  it('MonitorCanvasChart avoids idle 60fps rAF loops by default, caches CSS colors, and releases connections on unmount', async () => {
+    const raf = vi.spyOn(window, 'requestAnimationFrame');
+    const chart = mount(MonitorCanvasChart, {
+      props: { values: [0.1, 0.25, 0.4], color: '--on-m-cpu' },
+      attachTo: document.body
+    });
+    expect(raf).not.toHaveBeenCalled();
+    await chart.setProps({ values: [0.25, 0.4, 0.55] });
+    expect(raf).not.toHaveBeenCalled();
+    chart.unmount();
+
+    document.documentElement.style.setProperty('--on-test-cache-color', '#123456');
+    const styleSpy = vi.spyOn(window, 'getComputedStyle');
+    expect(resolveCssColor('--on-test-cache-color')).toBe('#123456');
+    const callsAfterFirst = styleSpy.mock.calls.length;
+    expect(resolveCssColor('--on-test-cache-color')).toBe('#123456');
+    expect(resolveCssColor('var(--on-test-cache-color)')).toBe('#123456');
+    expect(styleSpy.mock.calls.length).toBe(callsAfterFirst);
+
+    document.documentElement.setAttribute('data-theme', 'light');
+    document.documentElement.style.setProperty('--on-test-cache-color', '#654321');
+    expect(resolveCssColor('--on-test-cache-color')).toBe('#654321');
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.style.removeProperty('--on-test-cache-color');
+
+    const ctx = await context('/monitor');
+    const wrapper = await page(ctx);
+    const store = useMonitorStore();
+    await vi.waitFor(() => expect(store.connections.length).toBeGreaterThan(0));
+    wrapper.unmount();
+    expect(store.connections).toHaveLength(0);
   });
 });

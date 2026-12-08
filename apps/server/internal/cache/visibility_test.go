@@ -60,3 +60,41 @@ func TestVisibilityGenerationSeparatesWriteAfterFinalCheck(t *testing.T) {
 	_, err := Scope(ctx, backend).Load(ctx, "c:pkg:detail")
 	require.Error(t, err)
 }
+
+func TestVisibilityScopeIdempotentAndSaveManyFencesOnce(t *testing.T) {
+	ctx := context.Background()
+	memory := &limitedBackend{entries: map[string][]byte{}}
+	var generation atomic.Int64
+	var calls atomic.Int64
+	backend := Visibility{Backend: memory, Generation: func(context.Context) (int64, error) {
+		calls.Add(1)
+		return generation.Load(), nil
+	}}
+	scoped := Scope(ctx, backend)
+	require.EqualValues(t, 1, calls.Load())
+	// Re-scoping an already scoped backend must not re-query Generation.
+	rescoped := Scope(ctx, scoped)
+	require.Equal(t, Namespace(scoped), Namespace(rescoped))
+	require.EqualValues(t, 1, calls.Load())
+
+	entries := []Entry{
+		{Key: "c:browse:v2:apps:en-US::1", Value: []byte(`{"buckets":[]}`), TTL: time.Hour},
+		{Key: "c:browse:v2:apps:en-US:a:1", Value: []byte(`{"items":[]}`), TTL: time.Hour},
+		{Key: "c:browse:v2:apps:fresh", Value: []byte("mark"), TTL: 30 * time.Minute},
+	}
+	require.NoError(t, SaveMany(ctx, scoped, entries))
+	require.EqualValues(t, 2, calls.Load(), "SaveMany checks generation once for the entire batch")
+	for _, entry := range entries {
+		got, err := scoped.Load(ctx, entry.Key)
+		require.NoError(t, err)
+		require.Equal(t, entry.Value, got)
+	}
+	require.Contains(t, memory.entries, "c:browse:v2:apps:visibility:0:fresh")
+
+	// Advancing generation rejects a stale batch without writing any entry.
+	generation.Add(1)
+	clear(memory.entries)
+	require.Error(t, SaveMany(ctx, scoped, entries))
+	require.Empty(t, memory.entries)
+	require.Error(t, SaveMany(ctx, backend, entries), "unscoped Visibility rejects SaveMany")
+}

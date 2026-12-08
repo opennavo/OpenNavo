@@ -1,13 +1,23 @@
 import { createServer, type IncomingMessage } from 'node:http';
 import { getHeapStatistics } from 'node:v8';
+import { invalidatePackageLookupCache } from '../../shared/utils/packageLookupCache';
+import { purgeBoundedStorage } from '../utils/boundedCache';
 import { RequestCounter, countResponse } from '../utils/crawlerMetrics';
 import { InFlightCounter, localReadinessStatus, readCgroupMemoryLimit } from '../utils/internalHealth';
 import { loadShedState } from '../utils/loadShed';
 import { renderMemoryMetrics } from '../utils/memoryMetrics';
-import { clearSitemapStorage } from '../utils/sitemapStorage';
 import { clearOgImageCache } from '../utils/ogCache';
-import { cacheBuildIdentity } from './cache-storage';
+import { invalidatePackageOgVisibility } from '../utils/ogVisibility';
+import {
+  authorized,
+  cacheBuildIdentity,
+  PAGE_CACHE_BASE,
+  pageCacheMatcher,
+  pageCachePrefixes
+} from '../utils/pageCache';
 import { createPageProbe, ProbeBusyError } from '../utils/pageProbe';
+import { reloadSiteSettings } from '../utils/siteSettings';
+import { clearSitemapStorage } from '../utils/sitemapStorage';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_PATHS = 10000;
@@ -123,18 +133,19 @@ export default defineNitroPlugin(nitroApp => {
         const settingsCleared = settings ? await reloadSiteSettings() : undefined;
         if (settings && !settingsCleared) return reply(503, { removed: 0, settingsCleared: false });
         if (settings) await clearSitemapStorage();
-        // getKeys takes a namespace, not a string prefix: list the route caches and filter.
+        const og = body.og === true;
+        invalidatePackageOgVisibility(paths, og);
+        invalidatePackageLookupCache(paths);
+        // Batch-scan and batch-unlink matching route keys without loading the full Redis keyspace.
         const storage = useStorage('cache');
-        const matches = pageCacheMatcher(paths);
-        let removed = 0;
-        for (const key of await storage.getKeys(PAGE_CACHE_BASE)) {
-          if (!matches(key)) continue;
-          await storage.removeItem(key);
-          removed += 1;
-        }
+        const removed = await purgeBoundedStorage(storage, {
+          base: PAGE_CACHE_BASE,
+          mount: 'cache:',
+          matches: pageCacheMatcher(paths),
+          hintPrefixes: pageCachePrefixes(paths)
+        });
         // Share images are immutable for a month; the URL-change feed asks for their origin cache
         // to be dropped too when a visibility change can have made an old signed image private.
-        const og = body.og === true;
         const ogRemoved = await clearOgImageCache(useStorage('cache:nuxt-og-image'), paths, og);
         const result: Record<string, unknown> = { removed };
         if (settings) result.settingsCleared = true;

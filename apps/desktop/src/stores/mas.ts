@@ -1,4 +1,4 @@
-import { ref, shallowRef } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import type { AppStoreChangeReason, MasApp, MasInstalled, MasStatus } from '@/ipc/bindings';
 import { commands, unwrap } from '@/ipc/client';
@@ -71,14 +71,27 @@ export const useMasStore = defineStore('mas', () => {
     return items;
   }
 
+  const inFlightLookups = new Map<number, Promise<MasApp | null>>();
   async function get(adamId: number): Promise<MasApp | null> {
     const hit = records.get(adamId);
     if (hit && Date.now() - hit.at < LOOKUP_TTL) return hit.app;
+    const active = inFlightLookups.get(adamId);
+    if (active) return active;
     const revision = statusRevision;
-    const [app] = await unwrap(commands.masLookup([adamId]));
-    if (revision !== statusRevision) return get(adamId);
-    if (app) remember([app]);
-    return app ?? null;
+    const request = unwrap(commands.masLookup([adamId]))
+      .then(([app]) => {
+        if (revision !== statusRevision) {
+          if (inFlightLookups.get(adamId) === request) inFlightLookups.delete(adamId);
+          return get(adamId);
+        }
+        if (app) remember([app]);
+        return app ?? null;
+      })
+      .finally(() => {
+        if (inFlightLookups.get(adamId) === request) inFlightLookups.delete(adamId);
+      });
+    inFlightLookups.set(adamId, request);
+    return request;
   }
 
   /** Store records for catalog apps by bundle ID; misses are cached too, so a detail page asks Apple once. */
@@ -112,7 +125,14 @@ export const useMasStore = defineStore('mas', () => {
     installed.value = await unwrap(commands.masInstalled());
   }
 
-  const installedFor = (adamId: number) => installed.value.find(app => app.adamId === adamId) ?? null;
+  const installedById = computed(() => {
+    const map = new Map<number, MasInstalled>();
+    for (const app of installed.value) {
+      if (!map.has(app.adamId)) map.set(app.adamId, app);
+    }
+    return map;
+  });
+  const installedFor = (adamId: number) => installedById.value.get(adamId) ?? null;
   /** A record already fetched (search, lookup or bundle lookup), without asking Apple; task cards use it. */
   const peek = (adamId: number) => records.get(adamId)?.app ?? null;
 
@@ -125,6 +145,7 @@ export const useMasStore = defineStore('mas', () => {
     searches.clear();
     records.clear();
     bundles.clear();
+    inFlightLookups.clear();
     ++statusRevision;
     statusLoad = null;
     status.value = null;

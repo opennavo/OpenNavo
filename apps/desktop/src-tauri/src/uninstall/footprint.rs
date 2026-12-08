@@ -1,15 +1,21 @@
 use super::{
     Engine, now, poison,
     rules::{Snapshot, allocated_size_detail},
-    scan::scan_plan,
+    scan::scan_plan_inner,
 };
 use crate::{AppError, model::*};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
+const FOOTPRINT_BATCH_COUNT: usize = 8;
+const FOOTPRINT_BATCH_INTERVAL: Duration = Duration::from_millis(400);
+
 impl Engine {
     /// One app's footprint for the info sheet: a still valid cached value is returned as is.
     pub async fn footprint(
@@ -18,17 +24,18 @@ impl Engine {
         permissions: Permissions,
     ) -> Result<Footprint, AppError> {
         let revision = self.revision(&id)?;
-        self.footprint_revision(id, permissions, revision, false)
+        self.footprint_revision_inner(id, permissions, revision, false, false)
             .await
     }
     /// `fresh` recomputes even when the cached value still matches the bundle: data and caches change while the
     /// bundle stays the same, which is what scheduled scans are for.
-    async fn footprint_revision(
+    async fn footprint_revision_inner(
         self: &Arc<Self>,
         id: String,
         permissions: Permissions,
         revision: u64,
         fresh: bool,
+        background: bool,
     ) -> Result<Footprint, AppError> {
         let lock = self
             .footprint_locks
@@ -41,8 +48,10 @@ impl Engine {
         if self.revision(&id)? != revision {
             return Err(AppError::new("E_SCAN_CANCELED", "superseded"));
         }
-        let engine = self.clone();
-        crate::blocking(move || engine.list()).await?;
+        if !self.enumerated.load(Ordering::Acquire) {
+            let engine = self.clone();
+            crate::blocking(move || engine.ensure_enumerated()).await?;
+        }
         let app = self.app(&id)?;
         let snapshot = Snapshot::capture(Path::new(&app.app.path))?;
         if !fresh
@@ -64,15 +73,17 @@ impl Engine {
         let engine = self.clone();
         let cache_id = id.clone();
         let app_path = app.app.path.clone();
+        let emit_scan_progress = !background;
         let result = crate::blocking(move || {
             let cancel = AtomicBool::new(false);
-            let entry = scan_plan(
+            let entry = scan_plan_inner(
                 &engine,
                 &format!("footprint-{id}"),
                 vec![app.clone()],
                 rules,
                 permissions,
                 &cancel,
+                emit_scan_progress,
             )?;
             // No time limit: large apps (Xcode) are measured completely in the background.
             let bundle = allocated_size_detail(Path::new(&app.app.path), None, Some(&cancel)).ok();
@@ -119,11 +130,21 @@ impl Engine {
         if !snapshot.matches(Path::new(&app_path)) || self.app(&cache_id).is_err() {
             return Err(AppError::new("E_PLAN_EXPIRED", "app_changed"));
         }
-        {
-            let jobs = self.footprint_jobs.lock().map_err(poison)?;
+        let should_emit = {
+            let mut jobs = self.footprint_jobs.lock().map_err(poison)?;
             if jobs.revisions.get(&cache_id).copied().unwrap_or(0) != revision {
                 return Err(AppError::new("E_SCAN_CANCELED", "superseded"));
             }
+            if background {
+                jobs.states.insert(cache_id.clone(), JobState::Complete);
+                jobs.dirty_count += 1;
+            }
+            let should_flush = !background
+                || !jobs.states.values().any(|s| *s == JobState::Pending)
+                || jobs.dirty_count >= FOOTPRINT_BATCH_COUNT
+                || jobs
+                    .last_flush
+                    .is_none_or(|t| t.elapsed() >= FOOTPRINT_BATCH_INTERVAL);
             let mut cache = self.footprints.lock().map_err(poison)?;
             cache.insert(
                 cache_id,
@@ -134,10 +155,17 @@ impl Engine {
                     access,
                 },
             );
-            self.database
-                .set_meta("footprints_v1", &serde_json::to_string(&*cache)?)?;
+            if should_flush {
+                self.database
+                    .set_meta("footprints_v1", &serde_json::to_string(&*cache)?)?;
+                jobs.dirty_count = 0;
+                jobs.last_flush = Some(Instant::now());
+            }
+            should_flush
+        };
+        if should_emit {
+            self.footprint_changed();
         }
-        self.footprint_changed();
         Ok(result)
     }
 }
@@ -164,6 +192,8 @@ pub(crate) struct FootprintJobs {
     pub(crate) errors: HashMap<String, AppError>,
     pub(crate) states: HashMap<String, JobState>,
     last_scan: Option<i64>,
+    dirty_count: usize,
+    last_flush: Option<Instant>,
 }
 impl Engine {
     fn revision(&self, id: &str) -> Result<u64, AppError> {
@@ -297,11 +327,9 @@ impl Engine {
         {
             jobs.states.clear();
         }
+        jobs.last_flush = Some(Instant::now());
         for id in ids {
-            let revision = self
-                .footprint_sequence
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                + 1;
+            let revision = self.footprint_sequence.fetch_add(1, Ordering::AcqRel) + 1;
             jobs.revisions.insert(id.clone(), revision);
             jobs.errors.remove(&id);
             jobs.states.insert(id.clone(), JobState::Pending);
@@ -315,22 +343,21 @@ impl Engine {
                         return;
                     };
                     if engine.revision(&id).ok() != Some(revision) {
+                        engine.flush_dirty_if_settled();
                         return;
                     }
                     if attempt > 0 {
                         engine.set_footprint_state(&id, revision, JobState::Pending);
                     }
                     let error = match engine
-                        .footprint_revision(id.clone(), permissions, revision, true)
+                        .footprint_revision_inner(id.clone(), permissions, revision, true, true)
                         .await
                     {
-                        Ok(_) => {
-                            engine.set_footprint_state(&id, revision, JobState::Complete);
-                            return;
-                        }
+                        Ok(_) => return,
                         Err(error) => error,
                     };
                     if engine.revision(&id).ok() != Some(revision) {
+                        engine.flush_dirty_if_settled();
                         return;
                     }
                     if error.code == "E_NOT_FOUND" {
@@ -340,10 +367,12 @@ impl Engine {
                     if attempt == 2 {
                         if let Ok(mut jobs) = engine.footprint_jobs.lock() {
                             if jobs.revisions.get(&id).copied() != Some(revision) {
+                                engine.flush_dirty_locked(&mut jobs);
                                 return;
                             }
                             jobs.errors.insert(id.clone(), error);
                             jobs.states.insert(id.clone(), JobState::Failed);
+                            engine.flush_dirty_locked(&mut jobs);
                         }
                         engine.footprint_changed();
                     } else {
@@ -356,12 +385,37 @@ impl Engine {
         self.footprint_changed();
         Ok(())
     }
+    fn flush_dirty_locked(&self, jobs: &mut FootprintJobs) -> bool {
+        if jobs.dirty_count > 0
+            && !jobs.states.values().any(|s| *s == JobState::Pending)
+            && let Ok(cache) = self.footprints.lock()
+            && let Ok(encoded) = serde_json::to_string(&*cache)
+        {
+            let _ = self.database.set_meta("footprints_v1", &encoded);
+            jobs.dirty_count = 0;
+            jobs.last_flush = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+    fn flush_dirty_if_settled(&self) {
+        let flushed = self
+            .footprint_jobs
+            .lock()
+            .map(|mut jobs| self.flush_dirty_locked(&mut jobs))
+            .unwrap_or(false);
+        if flushed {
+            self.footprint_changed();
+        }
+    }
     fn set_footprint_state(&self, id: &str, revision: u64, state: JobState) {
         if let Ok(mut jobs) = self.footprint_jobs.lock() {
             if jobs.revisions.get(id).copied() != Some(revision) {
+                self.flush_dirty_locked(&mut jobs);
                 return;
             }
             jobs.states.insert(id.to_owned(), state);
+            self.flush_dirty_locked(&mut jobs);
         }
         self.footprint_changed();
     }
@@ -369,11 +423,13 @@ impl Engine {
     fn forget_footprint_job(&self, id: &str, revision: u64) {
         if let Ok(mut jobs) = self.footprint_jobs.lock() {
             if jobs.revisions.get(id).copied() != Some(revision) {
+                self.flush_dirty_locked(&mut jobs);
                 return;
             }
             jobs.revisions.remove(id);
             jobs.states.remove(id);
             jobs.errors.remove(id);
+            self.flush_dirty_locked(&mut jobs);
         }
         self.footprint_changed();
     }
