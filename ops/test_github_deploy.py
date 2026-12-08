@@ -3080,6 +3080,21 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
         self.assertEqual(service['mem_limit'], '768M')
         self.assertEqual(service['deploy']['resources']['limits']['memory'], '768M')
 
+    def test_align_cpu_limit_keeps_both_spellings_equal(self):
+        legacy_only = {'cpus': '0.5'}
+        deploy.align_cpu_limit(legacy_only)
+        self.assertEqual(legacy_only['cpus'], '0.5')
+        self.assertEqual(legacy_only['deploy']['resources']['limits']['cpus'], '0.5')
+        deploy_only = {'deploy': {'resources': {'limits': {'cpus': '0.5'}}}}
+        deploy.align_cpu_limit(deploy_only)
+        self.assertEqual(deploy_only['cpus'], '0.5')
+        conflict = {'cpus': '1.0', 'deploy': {'resources': {'limits': {'cpus': '0.5'}}}}
+        deploy.align_cpu_limit(conflict)
+        self.assertEqual(conflict['cpus'], '0.5')
+        untouched = {'image': 'example'}
+        deploy.align_cpu_limit(untouched)
+        self.assertEqual(untouched, {'image': 'example'})
+
     def test_application_dependency_remaps_only_release_suffixed_names(self):
         services = {'api': 'api_new', 'web': 'web_new', 'mcp': 'mcp_new'}
         self.assertEqual(deploy.application_dependency('api_previous', services), 'api_new')
@@ -3127,6 +3142,11 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
                 {'source': str(directory / 'admin.caddy'), 'target': '/etc/caddy/Caddyfile'},
                 {'source': str(directory / 'admin'), 'target': '/srv/admin'},
                 {'source': 'admin-state', 'target': '/srv/state'}]
+            overlay['services']['worker'] = {
+                'image': 'old',
+                'cpus': '1.0',
+                'deploy': {'resources': {'limits': {'cpus': '0.5'}}},
+            }
             (directory / 'deploy/rolling.compose.json').write_text(json.dumps(overlay))
             (directory / 'current-release.env').write_text('SERVER_IMAGE=old\n')
             (directory / 'live.caddy').write_text('{$WEB_DOMAIN} {\n\treverse_proxy {\n\t\tdynamic a\n\t}\n}\n')
@@ -3147,6 +3167,9 @@ globalThis.fetch = async () => ({ ok: true, text: async () => '# HELP opennavo_w
             api = candidate[obj.services['api']]
             self.assertEqual(api['mem_limit'], '768M')
             self.assertEqual(api['deploy']['resources']['limits']['memory'], '768M')
+            worker = candidate['worker']
+            self.assertEqual(worker['cpus'], '0.5')
+            self.assertEqual(worker['deploy']['resources']['limits']['cpus'], '0.5')
             self.assertEqual(candidate[obj.services['web']]['depends_on'], {
                 obj.services['api']: {'condition': 'service_healthy'},
                 'web-cache': {'condition': 'service_healthy'},

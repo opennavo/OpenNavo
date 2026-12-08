@@ -879,6 +879,21 @@ def set_memory_limit(service, memory):
     service['mem_limit'] = memory
 
 
+def align_cpu_limit(service):
+    """Keep the legacy cpus spelling equal to deploy.resources.limits.cpus.
+
+    Compose aborts when a service carries both with different values. A host base file can
+    supply the legacy value while the overlay supplies the deploy limit, so both must be
+    written together when either is present.
+    """
+    limits = service.get('deploy', {}).get('resources', {}).get('limits', {})
+    value = limits.get('cpus', service.get('cpus'))
+    if value is None:
+        return
+    service.setdefault('deploy', {}).setdefault('resources', {}).setdefault('limits', {})['cpus'] = value
+    service['cpus'] = value
+
+
 def application_dependency(name, services):
     """Point a release-suffixed application dependency at this release's service.
 
@@ -1542,6 +1557,7 @@ class Deployment:
         for service in overlay['services'].values():
             if isinstance(service.get('volumes'), list):
                 service['volumes'] = [compose_volume_entry(entry) for entry in service['volumes']]
+            align_cpu_limit(service)
             depends = service.get('depends_on')
             if isinstance(depends, dict):
                 service['depends_on'] = {application_dependency(name, self.services): value
